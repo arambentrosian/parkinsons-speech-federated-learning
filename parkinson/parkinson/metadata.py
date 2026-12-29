@@ -1,28 +1,8 @@
-"""Speaker demographic metadata (Age + Sex) for metadata-aware classification.
+"""Age and sex features for E3.
 
-Only age and sex are ever used as model inputs. The diagnosis label and any
-disease-specific clinical field (UPDRS, H-Y stage, disease duration,
-medication, ...) are deliberately never read into the feature vector - they
-would leak the target or confound the comparison against the audio-only
-baseline.
-
-Metadata is joined to recordings by the dataset's own `speaker_id` column
-(the same id the speaker-grouped splits/partitions are built from). A
-recording whose speaker has no metadata record keeps age/sex = missing - it
-is never imputed or guessed - and is counted in the matching report.
-
-Encoding (identical for every dataset, environment and client) - see
-METADATA_SPEC / encode_metadata():
-
-    [age_z, age_missing, sex_female, sex_male, sex_missing]
-
-age_z uses a FIXED public scaling rule, (age - 60) / 15 clipped to [-3, 3],
-rather than statistics fitted on any data. That keeps preprocessing identical
-between centralized and federated training and lets every federated client
-encode its own data without sharing anything about its age distribution.
-Train-split age mean/std are still computed (describe_splits), just not used
-for scaling.
-"""
+Encode age as (age - 60) / 15 clipped to [-3, 3]. Fixed scaling keeps the
+encoding consistent across clients. Missing values have separate indicators.
+Diagnosis and clinical scores are excluded from the feature vector."""
 
 import math
 import os
@@ -41,8 +21,7 @@ METADATA_FEATURES = ["age_z", "age_missing", "sex_female", "sex_male", "sex_miss
 METADATA_INPUT_DIM = len(METADATA_FEATURES)
 METADATA_EMBED_DIM = 16
 
-# Stored in every metadata-aware checkpoint/results file so inference can be
-# checked against the exact preprocessing the model was trained with.
+# Store the feature encoding alongside the trained classifier.
 METADATA_SPEC = {
     "version": 1,
     "features": METADATA_FEATURES,
@@ -55,14 +34,8 @@ METADATA_SPEC = {
     "embed_dim": METADATA_EMBED_DIM,
 }
 
-# ---------------------------------------------------------------------------
-# Per-dataset source configuration.
-# ---------------------------------------------------------------------------
 
-# NeuroVoz: one row per recording, with the same speaker's demographics
-# repeated on each of their rows. "ID" is only unique within its own HC/PD
-# csv, hence speaker_id = "<Group>_<ID>" (same as task._load_neurovoz_dataset).
-# Sex coding confirmed by the dataset owner: 1 = male, 0 = female.
+# NeuroVoz speaker IDs are unique within each group. Sex codes are 1 for male and 0 for female.
 NEUROVOZ_SOURCE = {
     "files": ["metadata_hc.csv", "metadata_pd.csv"],
     "group_column": "Group",
@@ -72,23 +45,9 @@ NEUROVOZ_SOURCE = {
     "sex_map": {1: "M", 0: "F"},
 }
 
-# ItalianPVS: one table per cohort, header on the 2nd row, columns
-# name / surname (initial only) / sex (F|M) / age. There is no speaker id
-# column, so recordings are linked through the filename key (see
-# task._italian_speaker_id): "<8-char block><2-digit birth year><M|F>", where
-# the block interleaves the first 4 letters of the first name with the first
-# 4 letters of the surname (name first, or - in some 2016-session files -
-# surname first). A recording's speaker is matched to a table row only when
-# ALL of these agree (see _match_italian_speaker):
-#   cohort  : HC recordings -> YHC/EHC tables, PD recordings -> PD table
-#   sex     : table sex == filename sex letter
-#   surname : table surname initial == decoded surname initial
-#   name    : table first name starts with the decoded name letters
-#   age     : table age == AGE_REFERENCE_YEAR - birth year (exact)
-# The tables' ages are referenced to 2017 (every matched row satisfies
-# age == 2017 - birth year, including speakers recorded in 2016). Anything
-# that doesn't resolve to exactly one person stays unmatched, with the near
-# misses listed in the matching report.
+# Italian cohort sheets have no shared speaker ID. Match on cohort, sex, age,
+# first-name letters and surname initial. Check both name orders and reject
+# ambiguous matches. The age reference year is 2017 for both sessions.
 ITALIAN_SOURCE = {
     "files": [
         {"file": "15 YHC.xlsx", "cohort": "young_HC", "label": 0},
@@ -109,11 +68,6 @@ class MetadataUnavailableError(RuntimeError):
     """Raised when metadata-aware mode is requested but metadata can't be loaded."""
 
 
-# ---------------------------------------------------------------------------
-# Value cleaning
-# ---------------------------------------------------------------------------
-
-
 def _clean_age(value, issues: list, context: str):
     """Return a float age, or NaN if missing/malformed/out of range."""
     if value is None or (isinstance(value, float) and math.isnan(value)):
@@ -131,9 +85,7 @@ def _clean_age(value, issues: list, context: str):
 
 
 def _clean_sex(value, sex_map: dict, issues: list, context: str):
-    """Map a raw sex code through the dataset's own sex_map to "F"/"M", or
-    None if missing/unknown. Codes are matched as-is, then as int (so 1.0 in
-    a float column matches key 1), then as upper-cased string."""
+    """Decode a dataset-specific sex code as F or M, returning None for unknown values."""
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return None
     candidates = [value]
@@ -152,18 +104,11 @@ def _clean_sex(value, sex_map: dict, issues: list, context: str):
 
 
 def _collapse_per_speaker(rows: pd.DataFrame, issues: list) -> tuple:
-    """Collapse a (speaker_id, age, sex) row table to one record per speaker.
-
-    A speaker whose rows disagree on a value (two different non-missing ages
-    or sexes) is AMBIGUOUS: that value is set to missing and reported, never
-    resolved by picking one. Rows that are merely missing a value don't
-    conflict with rows that have it.
-    """
+    """Merge rows by speaker and flag conflicting non-missing values."""
     table = {}
     ambiguous = []
     for spk, grp in rows.groupby("speaker_id", sort=True):
         ages = sorted(set(a for a in grp["age"] if not math.isnan(a)))
-        # pandas may turn None into NaN in an object column; only "F"/"M" count
         sexes = sorted(set(s for s in grp["sex"] if isinstance(s, str)))
         age = ages[0] if len(ages) == 1 else float("nan")
         sex = sexes[0] if len(sexes) == 1 else None
@@ -177,10 +122,7 @@ def _collapse_per_speaker(rows: pd.DataFrame, issues: list) -> tuple:
     return table, sorted(set(ambiguous))
 
 
-# ---------------------------------------------------------------------------
-# Per-dataset loaders. Each returns (table, ambiguous, issues, extra) where
-# table maps speaker_id -> {"age", "sex", "n_metadata_rows"}.
-# ---------------------------------------------------------------------------
+# Dataset loaders index demographic records by speaker ID.
 
 
 def _load_neurovoz_metadata() -> tuple:
@@ -230,8 +172,7 @@ def _letters(value) -> str:
 
 
 def _name_matches(decoded: str, name_letters: str) -> bool:
-    """decoded = 4 chars from the filename block (space/underscore = padding
-    or a corrupted character); name_letters = the table's first name."""
+    """Match decoded letters to the first name, allowing padding in short names."""
     if not name_letters:
         return False
     for j, ch in enumerate(decoded.upper()):
@@ -244,16 +185,14 @@ def _name_matches(decoded: str, name_letters: str) -> bool:
 
 
 def _read_italian_persons(issues: list) -> list:
-    """One entry per distinct person (duplicate rows - e.g. the same person
-    listed for two recording sessions - are collapsed, keeping every row
-    reference)."""
+    """Merge duplicate cohort records while retaining their source row references."""
     src = ITALIAN_SOURCE
     persons = {}
     for spec in src["files"]:
         path = os.path.join(ITALIAN_METADATA_DIR, spec["file"])
         if not os.path.exists(path):
             raise MetadataUnavailableError(
-                f"Italian metadata file not found: {path} (see metadata/italian/README.md)"
+                f"Italian metadata file not found: {path} (see the repository README)"
             )
         raw = pd.read_excel(path, sheet_name=0, header=src["header_row"])
         raw.columns = [str(c).strip() for c in raw.columns]
@@ -347,8 +286,7 @@ def _load_italian_metadata(dataset) -> tuple:
             ambiguous.append(spk)
         log[spk] = entry
 
-    # One person must not be claimed by two speaker ids (would mean an
-    # unmerged alias or a wrong match) - un-assign all of them if so.
+    # Reject competing matches to the same person.
     for spks in used.values():
         if len(spks) > 1:
             issues.append(f"one table person matched several speaker ids {spks} -> all set to missing")
@@ -384,11 +322,6 @@ _LOADERS = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Joining metadata onto a Dataset, and reporting
-# ---------------------------------------------------------------------------
-
-
 def _demographics(ages: list, sexes: list) -> dict:
     valid = [a for a in ages if not math.isnan(a)]
     return {
@@ -406,12 +339,7 @@ def _demographics(ages: list, sexes: list) -> dict:
 
 
 def attach_metadata(dataset, dataset_name: str):
-    """Return (dataset + "age"/"sex" columns, matching report).
-
-    Row order is untouched (columns are only appended), so every
-    speaker-grouped split/partition computed afterwards is identical to the
-    one computed on the audio-only dataset.
-    """
+    """Attach age and sex without changing recording order and return the matching report."""
     loader = _LOADERS.get(dataset_name)
     if loader is None:
         raise MetadataUnavailableError(f"No metadata source configured for dataset {dataset_name!r}")
@@ -428,7 +356,6 @@ def attach_metadata(dataset, dataset_name: str):
 
     dataset = dataset.add_column("age", ages).add_column("sex", sexes)
 
-    # ---- report ----
     class_names = {0: "HC", 1: "PD"}
     per_class = {}
     for lbl, name in class_names.items():
@@ -474,11 +401,7 @@ def attach_metadata(dataset, dataset_name: str):
 
 
 def complete_metadata_indices(dataset, dataset_name: str) -> list:
-    """Row indices whose speaker has BOTH age and sex (dataset must carry the
-    age/sex columns from attach_metadata). Speakers with incomplete metadata
-    are excluded from both E0 and E3 so the two experiments see identical
-    data and a missing-value indicator can't act as a class shortcut (all
-    missingness in these datasets is concentrated in one class)."""
+    """Select complete cases so missingness cannot serve as a proxy for the class label."""
     ages, sexes = list(dataset["age"]), list(dataset["sex"])
     speaker_ids, labels = list(dataset["speaker_id"]), list(dataset["label"])
     keep, excluded = [], {}
@@ -500,9 +423,7 @@ def complete_metadata_indices(dataset, dataset_name: str) -> list:
 
 
 def describe_splits(splits: dict, with_metadata: bool) -> dict:
-    """Speakers/recordings per class for each split (plus age/sex missingness
-    and train-split age statistics when metadata is attached). `splits` maps
-    split name -> Dataset (None entries are skipped)."""
+    """Summarize class counts, recording counts and metadata coverage by split."""
     out = {}
     for split_name, ds in splits.items():
         if ds is None:
@@ -543,16 +464,8 @@ def describe_splits(splits: dict, with_metadata: bool) -> dict:
     return out
 
 
-# ---------------------------------------------------------------------------
-# Feature encoding
-# ---------------------------------------------------------------------------
-
-
 def encode_metadata(ages, sexes) -> torch.Tensor:
-    """Encode per-recording age/sex into a (N, METADATA_INPUT_DIM) float tensor
-    using the fixed METADATA_SPEC rule. Missing values get explicit indicator
-    features and zeroed value features - a missing sex is never encoded as
-    either F or M."""
+    """Encode age, sex and missingness as a float tensor of shape (N, METADATA_INPUT_DIM)."""
     center, scale, clip = METADATA_SPEC["age_center"], METADATA_SPEC["age_scale"], METADATA_SPEC["age_clip"]
     rows = []
     for age, sex in zip(ages, sexes):
@@ -573,6 +486,5 @@ def encode_metadata(ages, sexes) -> torch.Tensor:
 
 
 def metadata_for_split(split) -> list:
-    """Per-row encoded metadata vectors for a Dataset split carrying age/sex
-    columns, in the split's row order (= cached-embedding order)."""
+    """Encode metadata in the same row order as the cached embeddings."""
     return list(encode_metadata(list(split["age"]), list(split["sex"])))

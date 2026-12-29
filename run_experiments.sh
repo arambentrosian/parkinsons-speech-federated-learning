@@ -19,22 +19,9 @@
 #   FL_STRATEGY=fedocw XSITE_STEPS=fl ./run_experiments.sh xsite   # federated step only
 #   (outputs under */results/experiments/CrossSite/<Strategy>/)
 #
-# Every run uses the same protocol: speaker-grouped, label-stratified splits
-# (test = each federated client's original 20% test speakers, split seed 42;
-# centralized runs use the union of the clients' splits, so both environments
-# train, select and test on the same speakers), a validation split of
-# 12.5% of the TRAIN speakers for early stopping / best-model selection, and
-# the pyproject/centralized defaults for epochs/rounds, lr, batch size and
-# patience. Federated: 2 clients (superlink connection "local-simulation-2c"
-# in ~/.flwr/config.toml), FedAvg. E0 and E3 differ only in --use-metadata.
-#
-# xsite: each dataset is one hospital (federated client 0 = Italian, client 1 =
-# Spanish), each keeping exactly its single-dataset splits. Per backbone/seed,
-# E0 (audio only): local only (the centralized single-dataset E0 run in
-# Centralized/, trained only if missing), centralized pooled over both hospitals,
-# federated cross-site, and the federated model fine-tuned locally at each
-# hospital. Selection weighs both hospitals equally (mean of the per-hospital
-# validation accuracies); test results are reported per hospital.
+# Hold out 20% of speakers for testing and 12.5% of the remainder for validation.
+# The centralized splits pool the corresponding client splits.
+# Cross-site selection averages validation accuracy across the two sites.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")" && pwd)"

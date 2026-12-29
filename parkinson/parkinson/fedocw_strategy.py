@@ -163,7 +163,6 @@ class FedOcw(FedAvg):
         self.eta = eta
         # Per-client personalized models: node_id -> ArrayRecord
         self.client_models: dict[int, ArrayRecord] = {}
-        # Best-model tracking
         self.best_eval_acc: float = 0.0
         self.best_global_arrays: Optional[ArrayRecord] = None
         self._latest_global_arrays: Optional[ArrayRecord] = None
@@ -182,7 +181,6 @@ class FedOcw(FedAvg):
         if self.fraction_train == 0.0:
             return []
 
-        # Sample nodes
         num_nodes = int(len(list(grid.get_node_ids())) * self.fraction_train)
         sample_size = max(num_nodes, self.min_train_nodes)
         node_ids, num_total = sample_nodes(grid, self.min_available_nodes, sample_size)
@@ -232,8 +230,6 @@ class FedOcw(FedAvg):
         if not valid_replies:
             return None, None
 
-        # Extract data from each reply
-        # Map: node_id -> (params_dict, grads_dict, num_examples)
         client_data = {}
         node_ids = []
         for msg in valid_replies:
@@ -245,7 +241,6 @@ class FedOcw(FedAvg):
             metrics_record = next(iter(msg.content.metric_records.values()))
             num_examples = int(metrics_record[self.weighted_by_key])
 
-            # Convert to numpy dicts
             params_np = OrderedDict(
                 {k: v.numpy() for k, v in params_record.items()}
             )
@@ -259,7 +254,6 @@ class FedOcw(FedAvg):
         if M == 0:
             return None, None
 
-        # Build ordered index
         node_id_to_idx = {nid: i for i, nid in enumerate(node_ids)}
 
         # Compute total N and standard weights w*_k = n_k / N
@@ -269,7 +263,6 @@ class FedOcw(FedAvg):
             dtype=np.float64,
         )
 
-        # Get parameter names from first client
         param_names = list(client_data[node_ids[0]][0].keys())
 
         # Precompute (θ_m − η·∇l_m) for all clients and all params
@@ -281,7 +274,6 @@ class FedOcw(FedAvg):
                 for name in param_names
             }
 
-        # For each client k, compute personalized model
         personalized_models = {}  # node_id -> {param_name -> np.ndarray}
 
         for k_nid in node_ids:
@@ -326,7 +318,6 @@ class FedOcw(FedAvg):
 
             personalized_models[k_nid] = personalized_params
 
-        # Store personalized models as ArrayRecords for next round
         for nid in node_ids:
             self.client_models[nid] = ArrayRecord(
                 OrderedDict(
@@ -351,7 +342,6 @@ class FedOcw(FedAvg):
             )
         )
 
-        # Aggregate training metrics
         reply_contents = [msg.content for msg in valid_replies]
         metrics = self.train_metrics_aggr_fn(
             reply_contents,

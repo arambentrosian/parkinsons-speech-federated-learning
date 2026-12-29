@@ -1,33 +1,7 @@
-"""Centralized (non-federated) training baseline for HC vs PD classification.
+"""Centralized HC vs PD training with the same encoder and speaker splits as the Flower clients.
 
-Reuses the exact model/data pipeline from the federated app (`parkinson.task`):
-same frozen backbone + Net classifier head, same speaker-grouped train/test
-split, same cached-embedding extraction. The only difference from a federated
-client is that here the model trains on the *entire* dataset in one process
-instead of a per-client partition, with a single persistent optimizer across
-all epochs (federated local training resets the optimizer every round; a
-centralized run has no rounds, so it doesn't).
-
-Usage (run from this directory, with its venv active):
-    python centralized_train.py --dataset italian --model-name facebook/wav2vec2-xls-r-300m
-    python centralized_train.py --dataset spanish --model-name openai/whisper-small
-
-Metadata-aware experiments (E0 = audio only, E3 = audio + age + sex), with a
-speaker-grouped validation split for model selection (see run_experiments.sh):
-    python centralized_train.py --dataset spanish --model-name openai/whisper-small \
-        --val-size 0.125 --seed 42                  # E0
-    python centralized_train.py --dataset spanish --model-name openai/whisper-small \
-        --val-size 0.125 --seed 42 --use-metadata   # E3
-These use the union of the --num-clients federated clients' train/val/test
-splits (parkinson.task.pooled_client_splits), so centralized and federated
-runs train, select and test on exactly the same speakers.
-Without --use-metadata / --val-size the original baseline behaviour and
-outputs are unchanged.
-
-Defaults are chosen to match the federated run-config in ../parkinson/pyproject.toml
-(lr, early-stopping-patience, batch size, train/test split, seed) so results are
-directly comparable - see parse_args() below for the exact mapping.
-"""
+The optimizer persists across epochs. For matched E0 and E3 experiments,
+use run_experiments.sh with a validation fraction of 0.125."""
 
 import argparse
 import csv
@@ -44,8 +18,8 @@ import torch
 from sklearn.metrics import precision_recall_fscore_support
 from torch.utils.data import DataLoader
 
-from parkinson.evaluation import (evaluate_loader, main_result, main_result_per_site, unpack_batch, write_main_result,
-                                  write_main_result_per_site)
+from parkinson.evaluation import (evaluate_loader, main_result, main_result_per_site, unpack_batch)
+from parkinson.reporting import write_history, write_summary
 from parkinson.metadata import METADATA_SPEC, describe_splits
 from parkinson.task import (
     EmbeddingDataset,
@@ -154,9 +128,7 @@ def parse_args():
 
 
 def evaluate(model, loader, device):
-    """Loss/accuracy plus per-class precision/recall, matching test_fn's loss/
-    accuracy semantics in parkinson.task but also returning predictions so
-    per-class metrics can be computed without a second forward pass."""
+    """Return loss, accuracy and per-class metrics from one evaluation pass."""
     model.to(device)
     model.eval()
     # Mean loss per recording, as parkinson.task.test() (federated eval_loss).
@@ -191,9 +163,7 @@ def evaluate(model, loader, device):
 
 
 def evaluate_selection(model, select, device):
-    """evaluate() on the selection split. `select` is one loader, or a dict
-    {site: loader} for cross-site runs: eval_acc/eval_loss are then the mean
-    over sites, so each hospital counts equally in model selection."""
+    """Average validation metrics equally across sites when selecting a pooled model."""
     if not isinstance(select, dict):
         return evaluate(model, select, device)
     per_site = {site: evaluate(model, loader, device) for site, loader in select.items()}
@@ -224,14 +194,7 @@ def concat_loader(loaders: list, batch_size: int, shuffle: bool) -> DataLoader:
 
 
 def train_centralized(model, trainloader, testloader, epochs, lr, device, patience, tie_break_on_loss=False):
-    """Train with a single persistent optimizer/scheduler across all epochs
-    (unlike parkinson.task.train(), which is designed to be called fresh each
-    federated round). Mirrors that function's loss/optimizer/clipping choices
-    so per-batch training dynamics match the federated clients exactly.
-
-    `testloader` is whatever split selection runs on - the validation split
-    under the val protocol. tie_break_on_loss=True (val protocol) prefers the
-    lower eval_loss among epochs with equal eval_acc."""
+    """Keep optimizer state across epochs and optionally break accuracy ties by lower loss."""
     model.to(device)
     criterion = torch.nn.CrossEntropyLoss(label_smoothing=0.1)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
@@ -336,14 +299,7 @@ def _strip_raw(result: dict) -> dict:
 
 
 def run_experiment(args, device):
-    """E0/E3 under the validation protocol: select on val, report test once.
-
-    Outputs go to <out-dir>/experiments/<results-folder>/<run_name>/<timestamp>/
-    so they never mix with the legacy baseline outputs. Cross-site runs
-    (--dataset italian,spanish: pooled training) select on the mean of the
-    hospitals' val accuracies and report test results per hospital;
-    --init-from starts from a checkpoint (local fine-tuning).
-    """
+    """Run E0 or E3 with optional checkpoint initialization and per-site evaluation."""
     model_tag = args.model_name.split("/")[-1]
     experiment = "E3" if args.use_metadata else "E0"
     sites = parse_sites(args.dataset)
@@ -357,8 +313,7 @@ def run_experiment(args, device):
 
     site_loaders = {}
     if cross_site:
-        # One hospital per dataset, each with exactly its single-dataset
-        # splits; training pools the hospitals' train splits.
+        # Reuse each site's single-dataset splits for the pooled experiment.
         site_splits = {site: load_site_splits(site, args.use_metadata, args.val_size) for site in sites}
         split_report = {site: describe_splits(sp, args.use_metadata) for site, sp in site_splits.items()}
         all_speakers = [set(sp[k]["speaker_id"]) for sp in site_splits.values() for k in ("train", "val", "test")]
@@ -377,8 +332,7 @@ def run_experiment(args, device):
         }
         select_loader = {site: site_loaders[site]["val"] for site in sites}
     else:
-        # Experiment cohort: speakers with complete age/sex metadata only, for E0
-        # and E3 alike (E0 still gets no metadata input).
+        # Restrict both E0 and E3 to speakers with complete metadata.
         dataset = get_dataset(args.dataset, use_metadata=args.use_metadata, complete_metadata_only=True)
         splits = pooled_client_splits(dataset, args.num_clients, val_size=args.val_size)
         split_report = describe_splits(splits, args.use_metadata)
@@ -404,8 +358,7 @@ def run_experiment(args, device):
         checkpoint = torch.load(args.init_from, map_location="cpu", weights_only=False)
         model.load_state_dict(checkpoint.get("state_dict", checkpoint))
         print(f"Initialized from {args.init_from}")
-    # Re-seed after construction: E3's extra metadata layers consume RNG, and
-    # this keeps the training data order identical between E0 and E3.
+    # Reset the RNG after initializing the additional E3 layers.
     set_seed(args.seed)
 
     history, best_state, best_epoch, best_acc = train_centralized(
@@ -483,38 +436,8 @@ def run_experiment(args, device):
         if config["init_from"]:
             f.write(f"init_from: {config['init_from']}\n")
         f.write("\nPer epoch (eval = validation set):\n")
-        for row in history:
-            line = (f"Epoch {row['epoch']}: train_loss={row['train_loss']:.4f}, "
-                    f"{'mean ' if cross_site else ''}eval_loss={row['eval_loss']:.4f}, "
-                    f"{'mean ' if cross_site else ''}eval_acc={row['eval_acc']:.4f}")
-            if cross_site:
-                line += " | " + ", ".join(
-                    f"{s} eval_loss={row[f'{s}_eval_loss']:.4f} eval_acc={row[f'{s}_eval_acc']:.4f}" for s in sites
-                )
-            f.write(line + "\n")
-        if cross_site:
-            write_main_result_per_site(f, main, "epoch")
-            f.write("\n--- Secondary metrics (best model, test set, per hospital) ---\n")
-            for site, site_test in test_per_site.items():
-                for level in ("recording", "speaker"):
-                    m = site_test[level]
-                    auc = f"{m['roc_auc']:.4f}" if m["roc_auc"] is not None else "n/a"
-                    f.write(
-                        f"Test {site} [{level}] n={m['n']} acc={m['accuracy']:.4f} "
-                        f"bal_acc={m['balanced_accuracy']:.4f} prec={m['precision']:.4f} rec={m['recall']:.4f} "
-                        f"spec={m['specificity']:.4f} f1={m['f1']:.4f} auc={auc} cm={m['confusion_matrix']}\n"
-                    )
-        else:
-            write_main_result(f, main, "epoch")
-        f.write(f"\n--- Secondary metrics (best model, test set{', both hospitals pooled' if cross_site else ''}) ---\n")
-        for level in ("recording", "speaker"):
-            m = test_result[level]
-            auc = f"{m['roc_auc']:.4f}" if m["roc_auc"] is not None else "n/a"
-            f.write(
-                f"Test [{level}] n={m['n']} acc={m['accuracy']:.4f} bal_acc={m['balanced_accuracy']:.4f} "
-                f"prec={m['precision']:.4f} rec={m['recall']:.4f} spec={m['specificity']:.4f} "
-                f"f1={m['f1']:.4f} auc={auc} cm={m['confusion_matrix']}\n"
-            )
+        write_history(f, history, "epoch", sites if cross_site else None)
+        write_summary(f, main, "epoch", test_result, per_site=test_per_site if cross_site else None)
     if cross_site:
         test_txt = ", ".join(f"{s}={m['test_acc']:.4f}" for s, m in main["per_site"].items())
         print(f"\n[{run_name}] best epoch {best_epoch} (mean eval_acc={main['eval_acc']:.4f}); "
@@ -549,9 +472,7 @@ def main():
     print(f"Loading '{args.dataset}' dataset...")
     dataset = get_dataset(args.dataset)
 
-    # Same speaker-grouped, label-stratified split used by every federated
-    # client (see parkinson.task.group_train_test_split) - no speaker's
-    # recordings appear in both train and test.
+    # Use the same speaker grouping and class stratification as the federated clients.
     train_data, test_data = group_train_test_split(dataset, test_size=args.test_size, seed=args.split_seed)
     print(f"Train: {len(train_data)} clips, Test: {len(test_data)} clips")
 
@@ -587,7 +508,6 @@ def main():
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     results_path = os.path.join(args.out_dir, f"{timestamp}_{tag}.txt")
     write_results(history, args, model_tag, best_epoch, best_acc, results_path)
-    # plot_curves(history, args.out_dir, f"{timestamp}_{tag}")  # disabled for now
 
 
 if __name__ == "__main__":

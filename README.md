@@ -1,14 +1,46 @@
-# Parkinson’s speech classification with federated learning
+# Parkinson’s disease classification from speech
 
-**Diploma thesis · Electrical and Computer Engineering · National Technical University of Athens**
+**Diploma thesis · School of Electrical and Computer Engineering · National Technical University of Athens**
 
-Can a classifier trained across simulated sites match a centralized model when both are evaluated on exactly the same speakers? This project compares two frozen speech encoders, XLS-R 300M and Whisper Small, on Italian Parkinson’s Voice and Speech and Spanish NeuroVoz recordings.
+I built a PyTorch pipeline to compare centralized training with federated learning on Italian and Spanish speech. The task is binary classification of speakers with Parkinson’s disease (PD) and healthy controls (HC). The key design choice was to keep the same speakers in the test set when changing the training method or client count.
 
-[Experimental results](docs/results.md) · [Training guide](docs/setup.md) · [Speaker splitting](parkinson/parkinson/splits.py) · [FedOcw implementation](parkinson/parkinson/fedocw_strategy.py)
+**151 speakers · 3,545 recordings · 36 archived runs** | [Training guide](docs/setup.md) · [Results CSV](reports/metrics.csv) · [Experiment runner](run_experiments.sh) · [Quick start](#quick-start)
 
-## What changed when training was federated?
+## Results
 
-Held-out **recording-level balanced accuracy** for audio-only runs with seed 42. Each row uses the same test speakers across all three methods. Federated runs use two simulated clients.
+In the two-site simulation, **Whisper Small with FedAvg classified 26 of 28 test speakers correctly**. Each client held one language. With the same encoder and FedOcw, which learns personalized client weights, the models classified 24 of 28 correctly.
+
+### One language per client
+
+Both sites contributed training and test speakers. These runs measure performance on new speakers from the two participating sites. Generalization to a third site remains untested.
+
+| Frozen encoder | Strategy | Italian | Spanish | Combined accuracy |
+| --- | --- | ---: | ---: | ---: |
+| XLS-R 300M | FedAvg | 8/8 | 16/20 | 85.7% |
+| XLS-R 300M | FedOcw | 7/8 | 15/20 | 78.6% |
+| Whisper Small | FedAvg | 8/8 | 18/20 | 92.9% |
+| Whisper Small | FedOcw | 7/8 | 17/20 | 85.7% |
+
+The server selects the round using the mean validation accuracy of the two sites, giving each site equal weight. Combined test accuracy gives each **speaker** equal weight.
+
+### Centralized and federated training within each language
+
+Here, two simulated clients split the speakers from a single dataset. The effect of federation varied by encoder and language. With XLS-R on Italian speech, FedAvg gained one correct prediction. With Whisper on Spanish speech, it lost one.
+
+| Dataset | Encoder | Centralized | FedAvg | Test speakers |
+| --- | --- | ---: | ---: | ---: |
+| Italian | XLS-R 300M | 87.5% | 100% | 8 |
+| Italian | Whisper Small | 87.5% | 87.5% | 8 |
+| Spanish NeuroVoz | XLS-R 300M | 75% | 75% | 20 |
+| Spanish NeuroVoz | Whisper Small | 85% | 80% | 20 |
+
+Both tables use audio only (E0) and seed 42. A single speaker changes Italian accuracy by 12.5 percentage points and Spanish accuracy by 5 points. These small test sets and a single seed limit conclusions about which method performs better. The models have no clinical validation.
+
+The [full results](reports/metrics.csv) also cover FedProx, client counts of 2, 4 and 6, and the addition of age and sex (E3). Each run has separate recording and speaker rows, with accuracy, balanced accuracy, sensitivity, specificity and F1 on a 0–1 scale. The numbers come from the original thesis runs.
+
+### Recording-level balanced accuracy
+
+Each clip contributes separately here. Speakers with more clips have more influence within their class. These E0 runs use two clients for each federated strategy and seed 42.
 
 | Dataset | Encoder | Centralized | FedAvg | FedOcw |
 |---|---|---:|---:|---:|
@@ -17,36 +49,74 @@ Held-out **recording-level balanced accuracy** for audio-only runs with seed 42.
 | NeuroVoz | XLS-R | 67.93% | 70.80% | **72.51%** |
 | NeuroVoz | Whisper | **72.96%** | 72.24% | 72.39% |
 
-The largest difference was on Italian XLS-R, where FedAvg scored 9.48 percentage points above centralized training. With Whisper on NeuroVoz, centralized training led FedAvg by 0.72 points. The Italian test set contains 119 recordings from just 8 speakers, and NeuroVoz contains 514 from 20. Repeated recordings are correlated. These single-seed comparisons cannot establish a general advantage or clinical validity.
+[All 36 recording-level results](docs/results.md) include sensitivity, specificity and F1. Language and site vary together in cross-site runs, so these experiments cannot separate their effects.
 
-## How it works
+## How the pipeline works
 
-1. **Keep speakers together.** Resolve recording aliases, partition speakers by class and hold out test speakers within each client. Pool the same partitions for centralized training. For 4 and 6 clients, redistribute whole speakers within each existing split.
-2. **Encode speech.** Normalize and resample audio, then cache hidden states from a frozen transformer. Learn a weighted mixture of layers and concatenate attention, mean and standard-deviation pooling.
-3. **Train the classification head.** E0 uses speech only. E3 adds an embedding of age and sex after pooling. Both use the same complete-metadata cohort to keep the comparison consistent.
-4. **Evaluate.** Select checkpoints on validation data. Report recording metrics and average the predicted PD probabilities within each speaker for a second evaluation.
-
-The cross-site experiment assigns one language dataset to each simulated client. Site and language vary together, so their effects cannot be separated. The simulation makes no formal privacy guarantee.
-
-## Run the protocol tests
-
-Python 3.12 and NumPy are enough for the synthetic checks. No recordings, GPU or model weights are required.
-
-~~~bash
-python -m pip install numpy
-python -m unittest discover -s tests -v
+~~~mermaid
+flowchart TD
+    A["Recordings grouped by speaker"] --> B["Normalize audio and resample to 16 kHz"]
+    B --> C["Frozen XLS-R or Whisper encoder"]
+    C --> D["Cache hidden states and learn layer weights"]
+    D --> E["Attention, mean and standard deviation pooling"]
+    E --> F["Trainable classifier"]
+    M["Age and sex in E3 only"] --> F
+    F --> G["Centralized optimizer"]
+    F --> H["Flower clients and server"]
+    G --> I["Average PD probability per speaker"]
+    H --> I
 ~~~
 
-For training, see the [Linux setup and data requirements](docs/setup.md). Individual recordings, participant metadata, alias corrections, checkpoints and predictions stay outside version control.
+- **Preventing leakage.** The [split logic](parkinson/parkinson/splits.py) keeps all recordings from one speaker together. Centralized training pools matching client splits. Changing the number of clients redistributes speakers within each split.
+- **Reusing computation.** The classifier learns a weighted mix of frozen encoder layers. Caching unpadded hidden states in float16 lets the training loop reuse them across epochs and rounds. The loader converts them to float32 for the classifier.
+- **Comparing inputs.** E0 uses speech alone. E3 concatenates encoded age and sex with the pooled audio features. Both use the same [complete-metadata cohort](parkinson/parkinson/metadata.py) so changing the input features leaves the study population fixed.
+- **Evaluating speakers.** The [speaker pooling code](parkinson/parkinson/metrics.py) averages recording probabilities for each speaker and predicts PD above 0.5. Clients send confusion counts so the server can compute pooled metrics. ROC-AUC requires prediction scores and is unavailable from counts alone.
 
-## Code map
+### Cohort after filtering
 
-| Location | Responsibility |
-|---|---|
-| [task.py](parkinson/parkinson/task.py) | Dataset loading, frozen encoders, pooling and classifier training |
-| [splits.py](parkinson/parkinson/splits.py) | Common speaker partitions and client regrouping |
-| [metadata.py](parkinson/parkinson/metadata.py) | Cohort matching and demographic feature encoding |
-| [client_app.py](parkinson/parkinson/client_app.py) and [server_app.py](parkinson/parkinson/server_app.py) | Flower messages, local updates, aggregation and checkpoint selection |
-| [centralized_train.py](parkinson_centralized/centralized_train.py) | Pooled baseline and local fine-tuning |
-| [metrics.py](parkinson/parkinson/metrics.py) and [evaluation.py](parkinson/parkinson/evaluation.py) | Confusion counts, speaker pooling and model evaluation |
-| [run_experiments.sh](run_experiments.sh) | Experiment orchestration |
+| Dataset | Train speakers | Validation speakers | Test speakers | Recordings across splits |
+| --- | ---: | ---: | ---: | ---: |
+| Italian | 34 | 4 | 8 | 770 |
+| Spanish NeuroVoz | 73 | 12 | 20 | 2,775 |
+
+The runner targets a 20% speaker holdout for testing and reserves 12.5% of the remaining speakers for validation. Stratification and rounding affect the final counts. Use the runner for the reported protocol. The standalone Flower default of `val-size=0` uses test data for model selection.
+
+## Quick start
+
+From the repository root, run the synthetic tests with Python alone. No recordings, model downloads or GPU are needed.
+
+~~~bash
+(cd parkinson && python3 -m unittest discover -s tests -p 'test_*.py')
+~~~
+
+Five additional tests check speaker partitions, label consistency and scoring. Run them in a Python 3.12 environment with NumPy installed.
+
+~~~bash
+python3.12 -m pip install numpy==2.4.6
+python3.12 -m unittest discover -s tests -v
+~~~
+
+To inspect the two-site results directly from the tracked CSV, run this snippet from the repository root.
+
+~~~python
+import csv
+
+with open("reports/metrics.csv", newline="") as stream:
+    for row in csv.DictReader(stream):
+        if row["environment"] == "federated_cross_site" and row["level"] == "speaker":
+            accuracy = float(row["accuracy"])
+            print(row["model_name"], row["strategy"], f"{accuracy:.1%}")
+~~~
+
+## Code guide
+
+| Component | Implementation |
+| --- | --- |
+| Speech encoders and classification head | [task.py](parkinson/parkinson/task.py) |
+| Centralized training and checkpoint selection | [centralized_train.py](parkinson_centralized/centralized_train.py) |
+| Local training and server orchestration | [client_app.py](parkinson/parkinson/client_app.py) · [server_app.py](parkinson/parkinson/server_app.py) |
+| Personalized aggregation by quadratic programming | [fedocw_strategy.py](parkinson/parkinson/fedocw_strategy.py) |
+| Shared text reports and aggregate export | [reporting.py](parkinson/parkinson/reporting.py) · [export_metrics.py](tools/export_metrics.py) |
+| Speaker partitions and metrics | [splits.py](parkinson/parkinson/splits.py) · [metrics.py](parkinson/parkinson/metrics.py) · [evaluation.py](parkinson/parkinson/evaluation.py) |
+
+See the [training guide](docs/setup.md) for private data requirements, environment setup and experiment commands.

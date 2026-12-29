@@ -1,12 +1,4 @@
-"""Smoke tests for the metadata-aware (E3) pipeline and E0 preservation.
-
-Plain python (pytest isn't installed in the venv). From parkinson/:
-    .venv/bin/python tests/smoke_metadata.py            # fast checks only
-    .venv/bin/python tests/smoke_metadata.py --backbone # + real XLS-R/Whisper forward on a few clips
-
-No training run is launched; every check uses synthetic tensors, the real
-metadata/split code, or a handful of real clips.
-"""
+"""Check E0 and E3 on the local datasets. Pass --backbone to run both speech encoders."""
 
 import glob
 import math
@@ -39,7 +31,7 @@ from parkinson.metadata import (  # noqa: E402
 )
 from parkinson.server_app import aggregate_evaluate_metrics, build_strategy, STRATEGIES  # noqa: E402
 
-from parkinson.paths import DATA_ROOT as REPO
+REPO = task.DATA_ROOT
 DIMS = {"facebook/wav2vec2-xls-r-300m": (1024, 25), "openai/whisper-small": (768, 13)}
 RESULTS = []
 
@@ -64,9 +56,6 @@ def synthetic_batch(hidden, layers, batch=4, seq=7, meta=True):
     mask[0, 5:] = False
     m = encode_metadata([65.0, None, 40.0, 80.0][:batch], ["F", "M", None, "M"][:batch]) if meta else None
     return x, mask, torch.tensor([0, 1, 0, 1][:batch]), m
-
-
-# ---------------------------------------------------------------------------
 
 
 @check("1. NeuroVoz metadata loads and matches every recording")
@@ -128,14 +117,15 @@ def t_unmatched():
     assert encode_metadata([out[0]["age"]], [out[0]["sex"]])[0].tolist() == [0.0, 1.0, 0.0, 0.0, 1.0]
 
 
-@check("5. Italian metadata: 46/48 speakers matched uniquely, known cases resolved, nothing guessed")
+@check("5. Italian metadata: 46/48 speakers matched uniquely, cohort counts checked, nothing guessed")
 def t_italian_matching():
     _, rep = attach_metadata(task.get_dataset("italian"), "italian")
     log = rep["speaker_matches"]
     matched = {k: v["person"] for k, v in log.items() if v["status"] == "matched"}
     assert len(matched) == 46, len(matched)
     assert len(rep["unmatched_speakers"]) == 2
-    assert rep["ambiguous_speakers"] == []
+    assert not rep["ambiguous_speakers"]
+    assert set(matched).isdisjoint(rep["unmatched_speakers"])
     for spk, p in matched.items():  # filename birth year must agree exactly with the table age
         assert p["age"] == 2017 - (1900 + int(spk[8:10])), (spk, p)
 
@@ -143,7 +133,7 @@ def t_italian_matching():
 @check("5b. Italian speaker aliases merged (one id per person)")
 def t_aliases():
     ids = set(task.get_dataset("italian")["speaker_id"])
-    for alias, canonical in task._ITALIAN_SPEAKER_ALIASES.items():
+    for alias, canonical in task.load_aliases().items():
         assert alias not in ids and canonical in ids, (alias, canonical)
     assert not any(i.endswith(".wav") for i in ids)
     assert len(ids) == 48, len(ids)
@@ -183,7 +173,7 @@ def t_splits():
             cs = _speaker_sets(c0)
             assert not (cs["train"] & cs["val"]) and not (cs["train"] & cs["test"]) and not (cs["val"] & cs["test"])
             client_spk.append(set().union(*cs.values()))
-            # each client's test split is still its original 20% (legacy) test speakers
+            # Preserve each client's original test speakers.
             _, legacy_test = task.group_train_test_split(
                 task.get_client_partition(cohort_e0, pid, 2), test_size=0.2, seed=42
             )
@@ -234,15 +224,14 @@ def t_four_client_splits():
                 for k in ("train", "val", "test"):
                     assert set().union(*(c[k] for c in clients)) == central[k], f"{name} {k}: union != centralized"
                     assert sum(len(c[k]) for c in clients) == len(central[k]), f"{name} {k}: speaker on 2 clients"
-                    # every client gets a speaker whenever the split has enough (Italian val: 4 speakers, so
-                    # with 6 clients two clients have no validation speaker and report 0 examples)
+                    # Four Italian validation speakers leave two clients empty in a six-client run.
                     assert sum(bool(c[k]) for c in clients) == min(n, len(central[k])), f"{name} {k}: empty client"
                 for a in range(n):
                     for b in range(a + 1, n):
                         assert not (set().union(*clients[a].values()) & set().union(*clients[b].values()))
             print(f"   {n} clients, {name}: speakers per client (train/val/test)",
                   [tuple(len(c[k]) for k in ("train", "val", "test")) for c in clients])
-    # the 2-client E0/E3 split and the legacy 4-client protocol keep their old code path
+    # Check the reference split and the original four-client protocol.
     cohort = task.get_dataset("italian", use_metadata=False, complete_metadata_only=True)
     two = task.load_client_splits("italian", 1, 2, use_metadata=False, val_size=0.125)
     assert list(two["test"]["speaker_id"]) == list(task.client_splits(cohort, 1, 2, 0.125)["test"]["speaker_id"])
@@ -290,7 +279,6 @@ def t_grads():
         assert p.grad is not None, f"no grad: {name}"
     assert net.metadata_encoder[0].weight.grad.abs().sum() > 0
     assert net.fc1.weight.grad[:, 3 * h :].abs().sum() > 0
-    # task.train() on a tiny loader runs end to end
     ds = task.EmbeddingDataset([torch.randn(l, 5, h).half() for _ in range(6)], [0, 1] * 3,
                                metadata=list(encode_metadata([60.0] * 6, ["F", "M", None] * 2)))
     loader = DataLoader(ds, batch_size=2, shuffle=True, collate_fn=task.embedding_collate_fn)
@@ -320,7 +308,7 @@ def t_legacy_ckpts():
         h, l = DIMS["openai/whisper-small"] if "whisper" in p else DIMS["facebook/wav2vec2-xls-r-300m"]
         # Legacy checkpoints predate audio_norm (added 2026-10-22); every
         # other weight must still fit exactly.
-        res = task.Net(h, l).load_state_dict(torch.load(p, map_location="cpu"), strict=False)
+        res = task.Net(h, l).load_state_dict(torch.load(p, map_location="cpu", weights_only=True), strict=False)
         assert not res.unexpected_keys, res.unexpected_keys
         assert sorted(res.missing_keys) == ["audio_norm.bias", "audio_norm.weight"], res.missing_keys
     print(f"   loaded {len(paths)} checkpoints")
@@ -391,7 +379,6 @@ def t_eval_loader():
 def t_backbones():
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     ds = task.get_dataset("spanish", use_metadata=True)
-    # a few clips from 2 HC + 2 PD speakers
     idx = [0, 1] + [i for i, l in enumerate(ds["label"]) if l == 1][:2]
     sub = ds.select(idx)
     for model_name, (h, l) in DIMS.items():
@@ -411,7 +398,9 @@ def t_backbones():
 
 if __name__ == "__main__":
     tests = [t_neurovoz_load, t_mapping_against_csv, t_encoding, t_unmatched, t_italian_matching, t_aliases, t_splits, t_cross_site_splits, t_four_client_splits,
-             t_shapes, t_grads, t_alignment, t_legacy_ckpts, t_fl_params, t_fl_metrics, t_metrics, t_eval_loader]
+             t_shapes, t_grads, t_alignment, t_fl_params, t_fl_metrics, t_metrics, t_eval_loader]
+    if "--legacy" in sys.argv:
+        tests.append(t_legacy_ckpts)
     if "--backbone" in sys.argv:
         tests.append(t_backbones)
     for t in tests:

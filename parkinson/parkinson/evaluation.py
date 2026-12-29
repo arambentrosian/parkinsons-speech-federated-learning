@@ -1,21 +1,19 @@
-"""Shared HC/PD evaluation: recording- and speaker-level binary metrics.
+"""Recording and speaker metrics for HC (0) and PD (1).
 
-Used by centralized training, the federated server (from summed confusion
-counts) and the offline federated checkpoint evaluator, so every environment
-reports exactly the same metric definitions. PD (label 1) is the positive
-class; recall = sensitivity, specificity = HC recall.
-
-Speaker-level predictions average P(PD) over a speaker's recordings and
-threshold at 0.5 - the same decision rule as recording level (argmax of the
-two logits).
-"""
+Each speaker's score is the mean PD probability across their recordings.
+Sensitivity measures PD recall and specificity measures HC recall."""
 
 import numpy as np
 import torch
 from sklearn.metrics import roc_auc_score
 from torch.utils.data import SequentialSampler
 
-from parkinson.metrics import confusion_counts, metrics_from_counts, speaker_level, _div
+# Keep existing imports of the report writers working.
+from parkinson.metrics import confusion_counts, metrics_from_counts, speaker_level
+from parkinson.reporting import (
+    write_main_result as write_main_result,
+    write_main_result_per_site as write_main_result_per_site,
+)
 
 COUNT_KEYS = ("tp", "tn", "fp", "fn")
 
@@ -28,9 +26,7 @@ def unpack_batch(batch, device):
 
 
 def predict(model, loader, device) -> dict:
-    """Run `model` over `loader` (must not be shuffled, so outputs stay
-    aligned with loader.dataset.speaker_ids). Loss is the mean CrossEntropy
-    per recording, matching task.test()."""
+    """Predict in dataset order to align scores with speaker IDs. Loss is averaged per recording."""
     if not isinstance(loader.sampler, SequentialSampler):
         raise ValueError("predict() needs an unshuffled loader to keep speaker alignment")
     model.to(device)
@@ -60,8 +56,7 @@ def binary_metrics(labels, probs) -> dict:
 
 
 def evaluate_loader(model, loader, device) -> dict:
-    """Loss plus recording- and speaker-level metrics for an unshuffled
-    loader whose dataset carries `speaker_ids`."""
+    """Compute loss and both levels of metrics from an unshuffled loader."""
     out = predict(model, loader, device)
     speaker_ids = loader.dataset.speaker_ids
     if speaker_ids is None or len(speaker_ids) != len(out["labels"]):
@@ -80,9 +75,7 @@ def evaluate_loader(model, loader, device) -> dict:
 
 
 def count_metrics(result: dict) -> dict:
-    """Flat confusion counts (rec_tp, ..., spk_fn) from evaluate_loader()'s
-    output - what a federated client reports so the server can sum them into
-    exact pooled metrics without seeing any per-sample prediction."""
+    """Flatten confusion counts for server aggregation without transmitting individual predictions."""
     flat = {}
     for level, prefix in (("recording", "rec"), ("speaker", "spk")):
         (tn, fp), (fn, tp) = result[level]["confusion_matrix"]
@@ -92,10 +85,7 @@ def count_metrics(result: dict) -> dict:
 
 
 def main_result(step: str, best: int, train_loss: float, eval_loss: float, eval_acc: float, test: dict | None) -> dict:
-    """A run's headline numbers: training loss, eval loss and eval accuracy
-    (validation set) of the selected round/epoch - highest eval accuracy,
-    ties -> lowest eval loss - plus that model's accuracy on the held-out
-    test set (recording level, like eval_acc). `step` is "round" or "epoch"."""
+    """Summarize the selected epoch or round and its held-out recording accuracy."""
     rec = (test or {}).get("recording")
     return {
         f"best_{step}": best,
@@ -108,29 +98,8 @@ def main_result(step: str, best: int, train_loss: float, eval_loss: float, eval_
     }
 
 
-def write_main_result(f, main: dict, step: str) -> None:
-    """The main-result block of results.txt."""
-    f.write("\n=== Main result ===\n")
-    f.write(f"Best {step}: {main[f'best_{step}']} (highest eval_acc, ties -> lowest eval_loss)\n")
-    f.write(
-        f"  train_loss={main['train_loss']:.4f}, eval_loss={main['eval_loss']:.4f}, "
-        f"eval_acc={main['eval_acc']:.4f}\n"
-    )
-    if main["test_acc"] is None:
-        f.write("Test accuracy of the best model: n/a\n")
-    else:
-        f.write(
-            f"Test accuracy of the best model: {main['test_acc']:.4f} "
-            f"(n={main['test_recordings']} recordings, test loss {main['test_loss']:.4f})\n"
-        )
-
-
 def main_result_per_site(step: str, best: int, train_loss: float, site_eval: dict, site_test: dict) -> dict:
-    """Cross-site headline numbers: the selected round/epoch (highest MEAN
-    eval accuracy over the hospitals, ties -> lowest mean eval loss), its
-    training loss, and per hospital its eval loss/accuracy and the selected
-    model's test accuracy. `site_eval`: {site: {"eval_loss", "eval_acc"}};
-    `site_test`: {site: evaluate_loader()-style result}."""
+    """Report the selected step and each site's validation and test results."""
     per_site = {}
     for site, ev in site_eval.items():
         rec = (site_test.get(site) or {}).get("recording")
@@ -148,19 +117,3 @@ def main_result_per_site(step: str, best: int, train_loss: float, site_eval: dic
         "eval_acc": sum(v["eval_acc"] for v in per_site.values()) / len(per_site),
         "per_site": per_site,
     }
-
-
-def write_main_result_per_site(f, main: dict, step: str) -> None:
-    """The main-result block of a cross-site results.txt."""
-    f.write("\n=== Main result ===\n")
-    f.write(f"Best {step}: {main[f'best_{step}']} (highest mean eval_acc over sites, ties -> lowest mean eval_loss)\n")
-    f.write(
-        f"  train_loss={main['train_loss']:.4f}, mean eval_loss={main['eval_loss']:.4f}, "
-        f"mean eval_acc={main['eval_acc']:.4f}\n"
-    )
-    for site, m in main["per_site"].items():
-        test = "n/a" if m["test_acc"] is None else (
-            f"{m['test_acc']:.4f} (n={m['test_recordings']} recordings, test loss {m['test_loss']:.4f})"
-        )
-        f.write(f"  {site}: eval_loss={m['eval_loss']:.4f}, eval_acc={m['eval_acc']:.4f} | "
-                f"test accuracy of the best model: {test}\n")

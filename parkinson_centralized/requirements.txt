@@ -1,9 +1,4 @@
-# Editable install of the sibling federated app. This pulls in torch,
-# transformers, datasets, librosa, numpy, pandas, etc. at the exact versions
-# pinned there, and gives us `import parkinson.task` (Net, dataset loaders,
-# embedding pipeline, speaker-grouped split) so centralized training runs the
-# identical model/data code as the federated clients - only difference is no
-# cross-client partitioning, so results are directly comparable.
+# Share the Flower project's model code and pinned dependencies.
 -e ../parkinson
 
 scikit-learn>=1.3.0

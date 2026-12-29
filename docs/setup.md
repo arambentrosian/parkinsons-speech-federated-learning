@@ -1,51 +1,59 @@
-# Running the thesis experiments
+# Training with authorized data
 
-## Environment
+This repository contains source code and aggregate metrics. Recordings, participant metadata, identity mappings and model checkpoints remain private. Simulated federation does not guarantee privacy.
 
-Use Linux with Bash, Python 3.12, an FFmpeg installation compatible with TorchCodec and enough memory for the encoder caches. Model downloads require access to the Hugging Face model hub or a populated cache. From the repository root, create separate environments to match the launcher.
+### Environment
 
-~~~bash
-(cd parkinson && python3.12 -m venv .venv && .venv/bin/python -m pip install -e .)
-(cd parkinson_centralized && python3.12 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt)
-~~~
-
-The Flower project pins the versions used for the experiments. For simulation, configure a Flower connection named local-simulation-2c with two virtual SuperNodes. Use local-simulation-4c or local-simulation-6c with the corresponding number for scaling runs. Ensure the workers can read the same absolute data paths and inherit the environment below.
-
-## Private inputs
-
-Obtain authorized copies of the datasets separately. PD_DATA_ROOT defaults to the repository root for an editable installation. Keep private inputs outside the checkout when possible.
+Use Linux with Bash, Python 3.12 (original environment 3.12.3), FFmpeg libraries compatible with TorchCodec and enough memory for the pretrained models. The first model load needs access to Hugging Face or an existing cache. Run all commands from the repository root.
 
 ~~~bash
-export PD_DATA_ROOT=/absolute/path/to/flower_parkinson
-export PD_ALIAS_FILE=/absolute/path/to/private/aliases.json
+python3.12 -m venv parkinson/.venv
+python3.12 -m venv parkinson_centralized/.venv
+(cd parkinson && .venv/bin/python -m pip install -e .)
+(cd parkinson_centralized && .venv/bin/python -m pip install -r requirements.txt)
 ~~~
 
-| Path relative to PD_DATA_ROOT | Contents |
-|---|---|
-| dataset/test/HC and dataset/test/PD | Italian WAV files by class |
+The Flower project pins the research dependencies in [pyproject.toml](../parkinson/pyproject.toml). The centralized environment installs the same package in editable mode.
+
+### Private inputs
+
+Supply authorized local copies outside Git. Set absolute paths in every process that reads data, including Flower simulation workers. For the original layout, run the following commands from the repository root. Adapt both paths to your local storage.
+
+~~~bash
+export PD_DATA_ROOT="$(cd ../flower_parkinson && pwd)"
+export PD_ITALIAN_ALIASES="$(cd ../private && pwd)/italian_aliases.json"
+~~~
+
+| Location below PD_DATA_ROOT | Required contents |
+| --- | --- |
+| dataset/test/HC and dataset/test/PD | Italian WAV files grouped by class |
 | metadata/italian | 15 YHC.xlsx, Tab 3.xlsx and TAB 5.xlsx |
 | neurovoz_v3/data/metadata | metadata_hc.csv and metadata_pd.csv |
-| neurovoz_v3 | Files at the relative paths in the Audio column |
+| neurovoz_v3 | Recordings at the relative paths in the Audio column |
 
-Italian data requires a private JSON object mapping alternate speaker IDs to verified canonical IDs. The parser lowercases the 11-character ID or uses the original filename if parsing fails. For example, a **synthetic** entry is `{"abcdefgh80m":"abcdfegh80m"}`. The thesis used seven verified corrections. A missing file stops Italian processing to avoid silently splitting a participant. Exact reproduction requires those private corrections. Spanish-only runs do not need the Italian map.
+The loader also accepts the prior `PD_ALIAS_FILE` setting or `PD_DATA_ROOT/private/aliases.json` when `PD_ITALIAN_ALIASES` is unset. Italian runs require the private JSON object mapping seven verified aliases to canonical speaker IDs. Without it, the loader stops to avoid splitting one speaker across groups. Spanish-only runs do not need that file. Both E0 and E3 experiments with validation require the corresponding cohort metadata. Keep raw logs, matching reports, checkpoints and individual predictions private.
 
-## Commands
+### Run experiments
+
+The smoke test checks both datasets. Add `--backbone` to exercise the encoders or `--legacy` to check trusted historical checkpoints under `PD_DATA_ROOT/legacy_results`. The Spanish training example only requires NeuroVoz and its metadata.
 
 ~~~bash
-# Centralized audio-only baseline, both encoders
+(cd parkinson && .venv/bin/python tests/smoke_metadata.py)
 METADATA=false ./run_experiments.sh central spanish
-
-# FedAvg with and without demographics
-./run_experiments.sh fl italian
-
-# Scale clients while keeping holdout speakers fixed
-FL_CLIENTS=4 METADATA=false ./run_experiments.sh fl spanish
-
-# FedProx and cross-site personalized training
-FL_STRATEGY=fedprox PROXIMAL_MU=0.001 METADATA=false ./run_experiments.sh fl italian
-FL_STRATEGY=fedocw XSITE_STEPS=fl ./run_experiments.sh xsite
 ~~~
 
-The launcher sets validation to 12.5% of the training speakers after the 20% test split. Direct entry points default to the older protocol with no validation split. Use the launcher for comparisons. Results appear under each training folder in results/experiments. Logs, matching reports and prediction files can identify participants. Keep them private.
+Federated commands require a configured Flower SuperLink simulation connection named local-simulation-2c in ~/.flwr/config.toml with two virtual SuperNodes. Use a matching connection for 4 or 6 clients. Allocate CPU and GPU resources for your hardware. The original machine configuration is external to this repository.
 
-The original integration tests require both datasets and the historical legacy_results checkpoints. Run them in the training environment with `(cd parkinson && .venv/bin/python tests/smoke_metadata.py)`. Add --backbone to run encoder forward passes.
+~~~bash
+METADATA=false ./run_experiments.sh fl spanish
+FL_STRATEGY=fedprox PROXIMAL_MU=0.001 ./run_experiments.sh fl italian
+FL_CLIENTS=4 METADATA=false ./run_experiments.sh fl italian
+XSITE_STEPS=fl FL_STRATEGY=fedavg ./run_experiments.sh xsite
+XSITE_STEPS=fl FL_STRATEGY=fedocw ./run_experiments.sh xsite
+~~~
+
+The cross-site experiment assigns one dataset to each of two clients. The runner also supports local, pooled and local fine-tuning steps. Training writes to each project's results/experiments directory. To review a new aggregate export before replacing the tracked summary:
+
+~~~bash
+python3.12 tools/export_metrics.py . > /tmp/thesis-metrics-review.csv
+~~~

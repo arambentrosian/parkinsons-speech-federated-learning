@@ -1,6 +1,5 @@
-"""parkinson: A Flower / PyTorch app."""
+"""Shared audio preprocessing, speaker splits and classification for HC vs PD."""
 
-import json
 import os
 import random
 import re
@@ -16,6 +15,19 @@ from datasets import Audio, ClassLabel, Dataset
 from torch.utils.data import DataLoader
 from transformers import AutoConfig, AutoFeatureExtractor, AutoModel
 
+from parkinson.paths import DATA_ROOT
+from parkinson.speaker_aliases import load_aliases
+from parkinson.splits import (
+    PROTOCOL_CLIENTS,
+    group_train_test_split,
+    get_speaker_partitions,
+    make_splits,
+    get_client_partition,
+    client_splits,
+    pooled_client_splits,
+    deal_speakers,
+    regrouped_client_splits,
+)
 from parkinson.evaluation import unpack_batch
 from parkinson.metadata import (
     METADATA_EMBED_DIM,
@@ -25,45 +37,23 @@ from parkinson.metadata import (
     metadata_for_split,
 )
 
-from parkinson.paths import DATA_ROOT, ALIAS_FILE
-from parkinson.splits import (
-    PROTOCOL_CLIENTS, group_train_test_split,
-    get_speaker_partitions,
-    make_splits,
-    get_client_partition,
-    client_splits,
-    pooled_client_splits,
-    deal_speakers,
-    regrouped_client_splits,
-)
-
 LOCAL_FILES_ONLY = False
+
 ITALIAN_DATASET_PATH = os.path.join(DATA_ROOT, "dataset", "test")
 NEUROVOZ_PATH = os.path.join(DATA_ROOT, "neurovoz_v3")
 
 EMBEDDING_TARGET_SR = 16000
 EMBEDDING_MAX_SAMPLES = 160000  # 10s cap, bounds per-sample compute/memory
 
-# Bottleneck rate used to homogenize every clip's resampling history (see
-# _resample_uniform). Deliberately not equal to EMBEDDING_TARGET_SR or to any
-# native rate in these datasets (16000, 44100), so the down/up-sample through
-# it is never a no-op for any clip.
+# Use an intermediate rate distinct from the native rates and the encoder input rate.
 RESAMPLE_BOTTLENECK_SR = 12000
 
-# Target RMS for per-clip loudness normalization (see _normalize_loudness).
-# Roughly the mean RMS observed across both classes in the italian corpus.
 LOUDNESS_TARGET_RMS = 0.05
 LOUDNESS_MAX_GAIN = 10.0
 
 
 def set_seed(seed: int) -> None:
-    """Fix random/numpy/torch RNGs for reproducible runs.
-
-    Nothing seeded this before, so model init (server) and DataLoader
-    shuffling/dropout (client) differed every run - on the italian dataset
-    this alone swung best eval_acc by ~20 points between otherwise-identical
-    runs, on top of the recording-condition confound (see _normalize_loudness).
-    """
+    """Seed Python, NumPy and PyTorch for reproducible training."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -71,16 +61,7 @@ def set_seed(seed: int) -> None:
 
 
 def _normalize_loudness(array: np.ndarray, target_rms: float = LOUDNESS_TARGET_RMS) -> np.ndarray:
-    """RMS-normalize a waveform so per-recording loudness can't act as a
-    classification shortcut.
-
-    The italian dataset's HC and PD clips were captured under different
-    recording conditions (a trivial classifier fed only sample-rate/loudness/
-    duration/peak - no audio understanding at all - hits ~81% test accuracy
-    on the same split used for training). Normalizing loudness removes the
-    RMS/peak part of that confound. Gain is capped so near-silent clips
-    don't get amplified into pure noise.
-    """
+    """Normalize waveform RMS with capped gain to limit noise amplification in quiet clips."""
     rms = float(np.sqrt(np.mean(array.astype(np.float64) ** 2)))
     if rms < 1e-8:
         return array
@@ -89,83 +70,25 @@ def _normalize_loudness(array: np.ndarray, target_rms: float = LOUDNESS_TARGET_R
 
 
 def _resample_uniform(array: np.ndarray, native_sr: int) -> np.ndarray:
-    """Resample to EMBEDDING_TARGET_SR via a fixed bottleneck rate, so every
-    clip goes through the exact same two real (non-no-op) resampling filters
-    regardless of its native sample rate.
-
-    Naively resampling "only if native_sr != EMBEDDING_TARGET_SR" is itself a
-    confound here: clips natively at 16kHz would pass through untouched while
-    clips natively at 44.1kHz would carry librosa's anti-aliasing filter
-    fingerprint - and in the italian dataset that native-rate split correlates
-    strongly with the label (HC is ~all 16kHz; a third of PD is 44.1kHz), so a
-    model can trivially key on "was this clip filtered" instead of pathology.
-    Routing everything through the same non-trivial bottleneck resample
-    removes that shortcut by making the filtering history identical for all
-    clips (native_sr != RESAMPLE_BOTTLENECK_SR != EMBEDDING_TARGET_SR always,
-    for every native rate seen in these datasets).
-    """
+    """Resample through 12 kHz so all recordings undergo the same final conversion to 16 kHz."""
     array = librosa.resample(array, orig_sr=native_sr, target_sr=RESAMPLE_BOTTLENECK_SR)
     return librosa.resample(array, orig_sr=RESAMPLE_BOTTLENECK_SR, target_sr=EMBEDDING_TARGET_SR)
 
 
-# ---------------------------------------------------------------------------
-# Dataset loading. Each loader returns a Dataset with "audio", "label"
-# (ClassLabel: HC/PD) and "speaker_id" columns, so the partitioning/splitting
-# code below is the same regardless of which dataset is selected.
-# ---------------------------------------------------------------------------
+# Both loaders expose audio, label and speaker_id for the same splitting code.
 
 _raw_datasets: dict = {}
 
 
-# Matches the patient identifier embedded in every italian-dataset filename:
-# <task-code><8-char anonymized name><2-digit birth year><gender letter><date><time>.wav,
-# (the 2 digits are the birth year, not the age: checked against the ItalianPVS
-# metadata tables, where age == recording year - (1900 + these digits) +-1 for
-# every matched speaker - see metadata._load_italian_metadata),
-# The task-code prefix (B1, B2, PR1, VU2, ...) varies per recording and is
-# excluded from the match on purpose, so recordings of the same patient
-# collapse to the same id regardless of which task produced them. The 8-char
-# name block is occasionally corrupted with a literal space or underscore in
-# place of a letter in the source data - that's still matched (and stays
-# consistent per patient) since it's the fixed-width name/age/gender shape
-# that's being anchored on, not the exact characters.
+# Ignore the recording task prefix when grouping clips by speaker.
 _ITALIAN_SPEAKER_ID_RE = re.compile(r"([A-Za-z _]{8}\d{2}[MF])\d+\.wav$", re.IGNORECASE)
 
 
-# Same person, different ids: the 2016 session spelled some names with the
-# name/surname interleave reversed, and a few files carry typos (a wrong birth
-# year, a corrupted name block, a broken pattern falling back to the raw
-# filename). Each alias was confirmed against the ItalianPVS metadata (same
-# name, surname initial, sex, cohort and age). Without this, one person's
-# recordings could land in both train and test, or on two FL clients.
-def load_aliases(path):
-    """Keep the original corrections private. Never silently split a known speaker."""
-    if not path.is_file():
-        return None
-    with path.open(encoding="utf-8") as file:
-        mapping = json.load(file)
-    if not isinstance(mapping, dict) or not mapping or not all(
-        isinstance(k, str) and isinstance(v, str) and k and v for k, v in mapping.items()
-    ):
-        raise ValueError("Expected a non-empty speaker alias mapping")
-    return mapping
-
-
-_ITALIAN_SPEAKER_ALIASES = load_aliases(ALIAS_FILE)
-
-
 def _italian_speaker_id(filename: str) -> str:
-    """Return the patient id parsed out of an italian-dataset filename, or
-    the filename itself if it doesn't match the expected format (a couple of
-    files in this dataset have typos breaking the pattern - falling back to
-    the filename just means that one clip is treated as its own speaker,
-    same as every clip was before this parsing existed). Known aliases of
-    the same person are then collapsed (_ITALIAN_SPEAKER_ALIASES)."""
-    if _ITALIAN_SPEAKER_ALIASES is None:
-        raise FileNotFoundError("Italian data requires a private alias map. See docs/setup.md")
+    """Resolve speaker aliases using the parsed ID or the full filename for malformed names."""
     match = _ITALIAN_SPEAKER_ID_RE.search(filename)
     speaker_id = match.group(1).lower() if match else filename
-    return _ITALIAN_SPEAKER_ALIASES.get(speaker_id, speaker_id)
+    return load_aliases().get(speaker_id, speaker_id)
 
 
 def _load_italian_dataset() -> Dataset:
@@ -199,10 +122,7 @@ def _load_neurovoz_dataset() -> Dataset:
     meta["file_path"] = meta["Audio"].apply(lambda x: os.path.join(NEUROVOZ_PATH, x))
     meta = meta[meta["file_path"].apply(os.path.exists)].reset_index(drop=True)
 
-    # Same patient can contribute multiple recordings. "ID" is only unique
-    # within its own HC/PD csv, so prefix with the group for a dataset-wide
-    # unique speaker id (keeps a speaker's recordings on one side of any
-    # train/test split, avoiding speaker leakage).
+    # NeuroVoz IDs are unique only within each diagnostic group.
     meta["speaker_id"] = meta["Group"] + "_" + meta["ID"].astype(str)
 
     dataset = Dataset.from_dict(
@@ -225,17 +145,7 @@ DATASET_LOADERS = {
 
 
 def get_dataset(dataset_name: str, use_metadata: bool = False, complete_metadata_only: bool = False) -> Dataset:
-    """Lazily load and cache the dataset selected by `dataset_name`.
-
-    With use_metadata=True the same dataset is returned with "age"/"sex"
-    columns appended (see metadata.attach_metadata) - row order, and so every
-    split/partition derived from it, is identical to the audio-only one.
-
-    complete_metadata_only=True (the E0/E3 experiment cohort, see
-    experiment_cohort) drops speakers lacking age or sex - for E0 as well as
-    E3, so both experiments use exactly the same speakers and splits. E0
-    still gets no age/sex columns.
-    """
+    """Cache recordings by dataset. The complete-metadata filter keeps E0 and E3 on the same cohort."""
     if dataset_name not in _raw_datasets:
         loader = DATASET_LOADERS.get(dataset_name)
         if loader is None:
@@ -260,20 +170,11 @@ def get_dataset(dataset_name: str, use_metadata: bool = False, complete_metadata
 
 
 def experiment_cohort(use_metadata: bool, val_size: float) -> bool:
-    """Whether a run belongs to the E0/E3 experiment protocol (validation
-    split and/or metadata), which uses the complete-metadata cohort. The
-    legacy protocol (no metadata, no validation split) keeps the full dataset."""
+    """Use the complete-metadata cohort for validation or metadata runs."""
     return bool(use_metadata) or val_size > 0
 
 
-# ---------------------------------------------------------------------------
-# Audio backbone. Two families are supported - wav2vec2 (raw-waveform SSL/ASR
-# checkpoints) and whisper (log-mel encoder-decoder checkpoints, encoder only
-# used here) - selected by `model_name` via _backbone_family(). Feature
-# extractor / model / dims are cached per `model_name` so a process only ever
-# loads a given checkpoint once, even though `dataset`+`model-name`
-# combinations are selected at run time.
-# ---------------------------------------------------------------------------
+# Cache feature extractors, encoders and dimensions by checkpoint.
 
 _feature_extractors: dict = {}
 _base_models: dict = {}
@@ -281,23 +182,12 @@ _model_dims: dict = {}
 
 
 def _backbone_family(model_name: str) -> str:
-    """Return "whisper" or "wav2vec2" depending on which architecture-specific
-    handling `model_name` needs (config field names, encoder extraction,
-    feature-extractor output format - see get_model_dims/get_base_model/
-    _extract_embeddings)."""
+    """Select the encoder family for the requested checkpoint."""
     return "whisper" if "whisper" in model_name.lower() else "wav2vec2"
 
 
 def get_processor(model_name: str):
-    """Lazily load and cache the feature extractor for `model_name`.
-
-    AutoFeatureExtractor (not AutoProcessor) is used deliberately: it works
-    for an ASR checkpoint like whisper-small (which also ships a tokenizer)
-    and for a plain SSL checkpoint like wav2vec2-xls-r-300m (which has no
-    tokenizer at all, so AutoProcessor.from_pretrained would fail on it)
-    alike - it resolves to the right feature-extractor class (Wav2Vec2FeatureExtractor,
-    WhisperFeatureExtractor, ...) either way.
-    """
+    """Cache the audio feature extractor without loading a tokenizer."""
     if model_name not in _feature_extractors:
         print(f"Loading feature extractor for {model_name}...")
         _feature_extractors[model_name] = AutoFeatureExtractor.from_pretrained(
@@ -307,13 +197,7 @@ def get_processor(model_name: str):
 
 
 def get_base_model(model_name: str):
-    """Lazily load and cache the frozen base backbone model for `model_name`.
-
-    wav2vec2 checkpoints load as encoder-only models directly. Whisper
-    checkpoints load as a full encoder-decoder WhisperModel; only the encoder
-    is ever used for embedding extraction here, so `.get_encoder()` discards
-    the (unused) decoder.
-    """
+    """Cache the frozen speech encoder. Whisper uses only the encoder half of the model."""
     if model_name not in _base_models:
         print(f"Loading base model {model_name}...")
         model = AutoModel.from_pretrained(model_name, local_files_only=LOCAL_FILES_ONLY)
@@ -327,16 +211,7 @@ def get_base_model(model_name: str):
 
 
 def get_model_dims(model_name: str) -> tuple:
-    """Return (hidden_size, num_hidden_states) for `model_name`.
-
-    num_hidden_states = encoder layers + 1 (the embedding-layer output), i.e.
-    len(outputs.hidden_states) with output_hidden_states=True. Net's learned
-    layer-weighting needs exactly this many weights, and it varies by
-    backbone (13 for whisper-small, 25 for wav2vec2-xls-r-300m). wav2vec2's
-    config exposes this as `hidden_size`/`num_hidden_layers`; whisper's
-    config uses `d_model`/`encoder_layers` instead (it also has separate
-    decoder_* fields, which are irrelevant since only the encoder is used).
-    """
+    """Return the hidden size and number of hidden states, including the embedding layer."""
     if model_name not in _model_dims:
         config = AutoConfig.from_pretrained(model_name, local_files_only=LOCAL_FILES_ONLY)
         if _backbone_family(model_name) == "whisper":
@@ -347,7 +222,7 @@ def get_model_dims(model_name: str) -> tuple:
 
 
 class AttentionPooling(nn.Module):
-    """Attention-based pooling to capture important temporal patterns."""
+    """Pool valid frames with learned attention weights."""
 
     def __init__(self, hidden_size: int):
         super().__init__()
@@ -368,19 +243,7 @@ class AttentionPooling(nn.Module):
 
 
 class Net(nn.Module):
-    """Model for Parkinson's disease classification using audio (HC vs PD).
-
-    Sized for whichever backbone is selected via `hidden_size` /
-    `num_hidden_states` (see get_model_dims), so the same architecture works
-    for whisper-small (768-dim, 13 hidden states) and wav2vec2-xls-r-300m
-    (1024-dim, 25 hidden states) alike.
-
-    use_metadata=False is the audio-only baseline (E0), unchanged. With
-    use_metadata=True (E3) a small metadata encoder embeds the encoded
-    age/sex vector (metadata.encode_metadata) and its output is concatenated
-    to the pooled audio embedding before fc1 (late fusion); fc1 is the only
-    existing layer that changes, and only in input width.
-    """
+    """Combine encoder layers and pool over time. E3 adds age and sex before the first dense layer."""
 
     def __init__(
         self,
@@ -393,26 +256,12 @@ class Net(nn.Module):
         super().__init__()
         self.hidden_size = hidden_size
 
-        # Learned softmax weighting over the backbone's hidden-state layers
-        # (embedding output + every transformer block). Both wav2vec2 (masked
-        # speech prediction) and whisper (ASR) are trained on tasks whose
-        # final layers tend to specialize toward increasingly linguistic/
-        # phonetic content, discarding paralinguistic detail - pitch,
-        # breathiness, tremor - that voice-pathology signal actually lives
-        # in. Zero-init gives a
-        # uniform starting blend across layers; backprop then learns which
-        # layers matter for this task instead of hardcoding "last layer".
+        # Zero logits give every encoder layer equal weight at initialization.
         self.layer_weights = nn.Parameter(torch.zeros(num_hidden_states))
 
         self.attention_pool = AttentionPooling(hidden_size=hidden_size)
 
-        # attention + mean + std pooling, concatenated, then normalized. The
-        # pooled backbone features are unnormalized with a few large outlier
-        # dimensions; feeding them raw into fc1 let AdamW push 92-100% of
-        # fc1's ReLU units permanently negative ("dead") within epoch 1 - and
-        # all of them in centralized Spanish Whisper E0, which then predicted
-        # one class for everything. LayerNorm keeps fc1's inputs on a stable
-        # scale. It consumes no RNG, so every other layer's init is unchanged.
+        # Normalize the concatenated attention, mean and standard deviation features before fc1.
         self.audio_norm = nn.LayerNorm(hidden_size * 3)
         self.fc1 = nn.Linear(hidden_size * 3, 512)
         self.fc2 = nn.Linear(512, 256)
@@ -420,11 +269,7 @@ class Net(nn.Module):
         self.fc4 = nn.Linear(64, 2)  # 2 classes: HC and PD
         self.dropout = nn.Dropout(0.5)
 
-        # Built only after every baseline layer, so the baseline layers'
-        # initial weights (and the RNG they consume) are identical between
-        # E0 and E3 at the same seed. fc1's audio columns are copied from the
-        # baseline-initialized fc1, so E3 starts from exactly E0's audio
-        # pathway plus freshly initialized metadata columns.
+        # Initialize the audio path first so E0 and E3 share initial audio weights at a fixed seed.
         self.use_metadata = use_metadata
         if use_metadata:
             self.metadata_encoder = nn.Sequential(
@@ -439,15 +284,12 @@ class Net(nn.Module):
                 self.fc1.bias.copy_(audio_fc1.bias)
 
     def forward(self, x, mask=None, metadata=None):
-        # x: (batch, num_hidden_states, seq_len, hidden_size) cached
-        #    multi-layer embeddings, or (batch, seq_len, hidden_size)
-        # mask: (batch, seq_len), True = real (non-padded) frame
+        # Cached states have shape (batch, layers, frames, hidden size).
         if x.dim() == 4:
             layer_weights = F.softmax(self.layer_weights, dim=0)
             x = torch.einsum("l,blsh->bsh", layer_weights, x)  # (batch, seq_len, hidden_size)
 
-        # Compute multiple pooling strategies, excluding padded frames so
-        # batch-induced padding doesn't leak into the pooled representation
+        # Exclude padding from all three pooling operations.
         attn_pooled = self.attention_pool(x, mask)
         if mask is not None:
             mask_f = mask.unsqueeze(-1).to(x.dtype)
@@ -476,21 +318,12 @@ class Net(nn.Module):
         return self.fc4(x)
 
 
-# In-memory cache of precomputed backbone embeddings, keyed by
-# (dataset_name, model_name, partition_id, num_partitions, split). The
-# backbone is fully frozen, so its output for a given clip never changes -
-# recomputing it every epoch/round is pure waste. This cache makes that
-# forward pass run exactly once per sample for the lifetime of the process.
+# Frozen encoder outputs can be reused across epochs and rounds.
 _embedding_cache: dict = {}
 
 
 def _forward_batch_wav2vec2(arrays, processor, base_model, device):
-    """Run one batch through a frozen wav2vec2 encoder.
-
-    Returns (all_layers, feature_mask): all_layers is
-    (num_hidden_states, batch, seq_len, hidden_size); feature_mask is
-    (batch, seq_len), True = real (non-padded) frame.
-    """
+    """Return stacked XLS-R hidden states and a mask of valid encoder frames."""
     processed = processor(
         arrays,
         sampling_rate=EMBEDDING_TARGET_SR,
@@ -503,29 +336,13 @@ def _forward_batch_wav2vec2(arrays, processor, base_model, device):
 
     outputs = base_model(input_values, attention_mask=attention_mask, output_hidden_states=True)
     all_layers = torch.stack(outputs.hidden_states, dim=0)
-    # wav2vec2's conv feature extractor downsamples raw samples to frames at
-    # a rate that depends on the model, so the raw-sample attention_mask has
-    # to be projected into that same downsampled frame space.
+    # Convert the sample mask to encoder frame resolution.
     feature_mask = base_model._get_feature_vector_attention_mask(all_layers.shape[2], attention_mask)
     return all_layers, feature_mask
 
 
 def _forward_batch_whisper(arrays, processor, base_model, device):
-    """Run one batch through a frozen whisper encoder.
-
-    WhisperFeatureExtractor pads/truncates every clip to a fixed 30s
-    (3000 mel-frame) window regardless of actual length, unlike wav2vec2's
-    variable-length raw-waveform padding. Clips here are already capped at
-    EMBEDDING_MAX_SAMPLES (10s), so most of that window is padding, and the
-    padding fraction varies by clip duration - since this codebase already
-    goes out of its way to remove duration/loudness confounds (see
-    _normalize_loudness/_resample_uniform), that padding is excluded from
-    pooling via feature_mask below rather than left to dilute the pooled
-    embedding by a duration-dependent amount.
-
-    Returns (all_layers, feature_mask) in the same shapes as
-    _forward_batch_wav2vec2.
-    """
+    """Return Whisper encoder states and mask frames beyond the original clip duration."""
     processed = processor(
         arrays,
         sampling_rate=EMBEDDING_TARGET_SR,
@@ -537,10 +354,7 @@ def _forward_batch_whisper(arrays, processor, base_model, device):
 
     outputs = base_model(input_features, attention_mask=mel_mask, output_hidden_states=True)
     all_layers = torch.stack(outputs.hidden_states, dim=0)
-    # Whisper's encoder halves the time dimension via a fixed stride-2 conv
-    # (3000 mel frames -> 1500 encoder states, true for every whisper
-    # checkpoint size) - downsample the mel-frame mask the same way so it
-    # lines up with all_layers' seq_len.
+    # Whisper's stride-2 convolution halves the number of frames.
     feature_mask = mel_mask[:, ::2][:, : all_layers.shape[2]].bool()
     return all_layers, feature_mask
 
@@ -552,21 +366,7 @@ _BATCH_FORWARD_FNS = {
 
 
 def _extract_embeddings(dataset: Dataset, model_name: str, device, batch_size: int = 8):
-    """Run the frozen backbone once per sample in `dataset`.
-
-    Samples are mini-batched purely for GPU throughput during extraction; the
-    per-batch padding used to run that batch is trimmed away immediately
-    afterward using the model's real feature-level attention mask, so each
-    cached embedding holds only genuine (non-padded) frames and is safe to
-    reuse in any future batch grouping.
-
-    Every hidden-state layer (not just the last) is cached - stacked as
-    (num_hidden_states, seq_len, hidden_size) - so Net's learned per-layer
-    weighting has all of them available without re-running the backbone.
-    Cached in float16 purely to bound cache memory (num_hidden_states is a
-    ~13x-25x multiplier over caching a single layer); it's upcast to float32
-    before any compute happens, in embedding_collate_fn.
-    """
+    """Cache unpadded hidden states from all encoder layers in float16 to reduce memory use."""
     processor = get_processor(model_name)
     base_model = get_base_model(model_name)
     base_model.to(device)
@@ -603,14 +403,7 @@ def get_cached_embeddings(dataset_split: Dataset, model_name: str, device, cache
 
 
 class EmbeddingDataset(torch.utils.data.Dataset):
-    """Wraps precomputed (embedding, label[, metadata]) items for a DataLoader.
-
-    `metadata` (optional) is a list of encoded age/sex vectors aligned
-    index-for-index with `embeddings` (both come from the same split rows in
-    order), so each item carries its own metadata through any shuffling.
-    `speaker_ids` is kept for speaker-level evaluation only - it is never
-    returned as a model input.
-    """
+    """Keep labels and optional metadata aligned with embeddings. Speaker IDs are for evaluation only."""
 
     def __init__(self, embeddings: list, labels: list, metadata: list = None, speaker_ids: list = None):
         if metadata is not None and len(metadata) != len(labels):
@@ -629,12 +422,7 @@ class EmbeddingDataset(torch.utils.data.Dataset):
 
 
 def embedding_collate_fn(batch):
-    """Pad variable-length cached embeddings into a batch, with a real mask.
-
-    Each cached embedding is (num_hidden_states, seq_len, hidden_size),
-    float16. Padded/batched here as float32 - the precision compute actually
-    runs in - so the float16 cache never leaks into the classifier's math.
-    """
+    """Pad cached sequences and return float32 embeddings with a valid-frame mask."""
     embeddings, labels, metadata = zip(*batch)
     num_hidden_states, _, hidden_size = embeddings[0].shape
     max_len = max(e.shape[1] for e in embeddings)
@@ -651,8 +439,7 @@ def embedding_collate_fn(batch):
 
 
 def build_loader(split: Dataset, model_name: str, device, cache_key, use_metadata: bool, batch_size: int, shuffle: bool):
-    """DataLoader over cached backbone embeddings for `split` (+ encoded
-    age/sex when use_metadata)."""
+    """Build a loader over cached embeddings and optional metadata."""
     embeddings, labels = get_cached_embeddings(split, model_name, device, cache_key=cache_key)
     metadata = metadata_for_split(split) if use_metadata else None
     return DataLoader(
@@ -664,29 +451,18 @@ def build_loader(split: Dataset, model_name: str, device, cache_key, use_metadat
 
 
 def parse_sites(dataset_name: str) -> list:
-    """Datasets named by `dataset_name`: one name for a single-dataset run, or
-    a comma-separated list (e.g. "italian,spanish") for a cross-site run,
-    where each dataset is one hospital."""
+    """Parse a comma-separated list of dataset names."""
     return [name.strip() for name in dataset_name.split(",")]
 
 
 def load_site_splits(site: str, use_metadata: bool = False, val_size: float = 0.125) -> dict:
-    """One hospital's {"train", "val", "test"} splits in a cross-site run:
-    its whole complete-metadata cohort, split exactly as in the
-    single-dataset E0/E3 runs (the union of its 2 federated clients' splits),
-    so cross-site results are evaluated on the same speakers."""
+    """Reuse the site's pooled single-dataset splits for cross-site evaluation."""
     dataset = get_dataset(site, use_metadata=use_metadata, complete_metadata_only=True)
     return pooled_client_splits(dataset, 2, val_size=val_size)
 
 
 def load_client_splits(dataset_name: str, partition_id: int, num_partitions: int, use_metadata: bool = False, val_size: float = 0.0) -> dict:
-    """This client's {"train", "val", "test"} Dataset splits.
-
-    Cross-site runs (dataset_name lists several datasets) give client i the
-    whole of dataset i (see load_site_splits); otherwise the dataset is
-    partitioned across the clients by speaker. E0/E3 runs (val_size > 0) with
-    a number of clients other than PROTOCOL_CLIENTS regroup the protocol's
-    speakers (regrouped_client_splits); the legacy protocol is unchanged."""
+    """Assign one site per client in cross-site runs, or partition a single dataset by speaker."""
     sites = parse_sites(dataset_name)
     if len(sites) > 1:
         if num_partitions != len(sites):
@@ -711,15 +487,10 @@ def load_data(
     use_metadata: bool = False,
     val_size: float = 0.0,
 ):
-    """Load a client's partition of `dataset_name`, as cached `model_name` embeddings.
-
-    Returns (trainloader, valloader, testloader). With val_size == 0 (legacy
-    protocol) there is no validation split and valloader is the testloader.
-    """
+    """Return train, validation and test loaders. With no validation split, selection uses the test loader."""
     splits = load_client_splits(dataset_name, partition_id, num_partitions, use_metadata, val_size)
 
-    # Cache keys are unchanged for the legacy protocol; the val protocol's
-    # train split is smaller, so it gets its own key.
+    # Distinguish the full dataset from the complete-metadata cohort in the cache.
     cache_prefix = (dataset_name, model_name, partition_id, num_partitions)
     if experiment_cohort(use_metadata, val_size):
         cache_prefix += ("complete_metadata",)
@@ -735,23 +506,19 @@ def load_data(
 
 
 def train(model, trainloader, epochs, lr, device, proximal_mu=0.0):
-    """Train the model on the training set (precomputed, cached backbone embeddings)."""
+    """Train the classifier on cached embeddings."""
     model.to(device)
 
-    # Snapshot of the global weights just received from the server, used
-    # below for the FedProx proximal term (mu/2) * ||w - w_global||^2.
+    # Keep the initial global weights fixed for the FedProx penalty.
     global_params = [p.detach().clone() for p in model.parameters()] if proximal_mu > 0 else None
 
-    # Use label smoothing to prevent overconfidence
     criterion = torch.nn.CrossEntropyLoss(label_smoothing=0.1).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
 
-    # Learning rate scheduler for better convergence
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs * len(trainloader))
 
     model.train()
-    # Reported train_loss = mean loss per training recording (not per batch),
-    # so it is defined exactly as in centralized training.
+    # Weight batch losses by recording count.
     running_loss = 0.0
     num_samples = 0
 
@@ -774,13 +541,11 @@ def train(model, trainloader, epochs, lr, device, proximal_mu=0.0):
             optimizer.zero_grad()
             loss.backward()
 
-            # Gradient clipping to prevent exploding gradients
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
             optimizer.step()
             scheduler.step()
-            # Reported loss excludes the proximal penalty, so train_loss means
-            # the same thing for every strategy and for centralized training.
+            # Exclude the proximal penalty when comparing training loss across strategies.
             running_loss += ce_loss.item() * labels.size(0)
             num_samples += labels.size(0)
 
@@ -789,14 +554,7 @@ def train(model, trainloader, epochs, lr, device, proximal_mu=0.0):
 
 
 def compute_gradients(model, trainloader, device):
-    """Compute the gradient of the local loss at the current model weights
-    (pre-cached backbone embeddings).
-
-    Required by the FedOcw strategy, which needs ∇l_m(θ_m) — the gradient of
-    each client's local loss evaluated at its final local model — to solve
-    its per-client aggregation-weight QP. Averaged over the full trainloader
-    so it approximates the gradient of the client's true local loss.
-    """
+    """Average local loss gradients over the training set for the FedOcw weight optimization."""
     model.to(device)
     model.eval()  # gradient at the final weights, without dropout noise
     criterion = torch.nn.CrossEntropyLoss()
@@ -822,11 +580,10 @@ def compute_gradients(model, trainloader, device):
 
 
 def test(net, testloader, device):
-    """Validate the model on the test set (pre-cached backbone embeddings)."""
+    """Evaluate the classifier on cached embeddings."""
     net.to(device)
     net.eval()  # Switch to eval mode (disables dropout)
-    # Loss = mean per recording (summed, then / total), so the server's
-    # num-examples-weighted average equals the loss over all clients' data.
+    # Weight local losses by recording count for aggregation.
     criterion = torch.nn.CrossEntropyLoss(reduction="sum")
     correct, loss = 0, 0.0
     total = 0

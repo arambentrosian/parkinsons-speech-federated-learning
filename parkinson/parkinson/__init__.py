@@ -1,1 +1,1 @@
-"""parkinson: A Flower / PyTorch app."""
+"""Speech classification with PyTorch and Flower."""

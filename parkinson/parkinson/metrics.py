@@ -19,7 +19,7 @@ def _div(a, b):
 
 
 def metrics_from_counts(tp, tn, fp, fn) -> dict:
-    """Every threshold metric derivable from a confusion matrix."""
+    """Derive binary classification metrics from confusion counts."""
     n = tp + tn + fp + fn
     recall = _div(tp, tp + fn)
     specificity = _div(tn, tn + fp)
@@ -39,8 +39,7 @@ def metrics_from_counts(tp, tn, fp, fn) -> dict:
 
 
 def speaker_level(labels, probs, speaker_ids) -> tuple:
-    """Average P(PD) per speaker. Returns (labels, probs, speaker_ids) with
-    one entry per speaker, in first-appearance order."""
+    """Average PD probabilities by speaker in order of first appearance."""
     agg = OrderedDict()
     for y, p, s in zip(labels, probs, speaker_ids):
         entry = agg.setdefault(s, {"label": int(y), "probs": []})

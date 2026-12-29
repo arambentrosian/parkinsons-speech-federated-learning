@@ -1,4 +1,4 @@
-"""parkinson: A Flower / PyTorch app."""
+"""Flower server for strategy selection, validation and checkpointing."""
 
 import csv
 import json
@@ -15,21 +15,14 @@ from flwr.serverapp.strategy import (
     Result,
 )
 from flwr.serverapp.strategy.strategy_utils import aggregate_metricrecords
-from parkinson.evaluation import (COUNT_KEYS, main_result, main_result_per_site, metrics_from_counts, write_main_result,
-                                  write_main_result_per_site)
+from parkinson.evaluation import (COUNT_KEYS, main_result, main_result_per_site, metrics_from_counts)
+from parkinson.reporting import write_history, write_summary
 from parkinson.fedocw_strategy import FedOcw
 from parkinson.metadata import METADATA_SPEC
 from parkinson.task import Net, get_model_dims, parse_sites, set_seed
 
-# Per-experiment outputs (val protocol / metadata runs) go under
-# results/experiments/ relative to the ServerApp's working directory - the
-# same place the legacy results/ and best_model_*.pt files are written. Not
-# relative to __file__: Flower runs the ServerApp from an extracted copy of
-# the app under ~/.flwr/apps/, so __file__ doesn't point into this project.
+# Paths are relative to the Flower app's working directory.
 EXPERIMENTS_DIR = os.path.join("results", "experiments")
-# Experiment outputs are grouped by aggregation strategy:
-# results/experiments/<StrategyFolder>/<run_name>/<timestamp>/, and cross-site
-# runs under results/experiments/CrossSite/<StrategyFolder>/.
 STRATEGY_FOLDERS = {
     "fedavg": "FedAvg", "fedprox": "FedProx", "fedadam": "FedAdam", "fedocw": "FedOcw",
 }
@@ -38,10 +31,7 @@ COUNT_METRIC_KEYS = [f"{prefix}_{key}" for prefix in ("rec", "spk") for key in C
 
 
 def aggregate_evaluate_metrics(records: list, weighting_metric_name: str) -> MetricRecord:
-    """Flower's default weighted averaging for every metric (so eval_loss /
-    eval_acc are exactly what they were before), except the clients'
-    confusion counts, which are SUMMED - giving exact pooled
-    recording-/speaker-level metrics (speakers never span clients)."""
+    """Sum confusion counts across disjoint speakers and use weighted means for other metrics."""
     aggregated = aggregate_metricrecords(records, weighting_metric_name)
     if "partition-id" in aggregated:
         del aggregated["partition-id"]  # an identifier, not a metric
@@ -51,13 +41,8 @@ def aggregate_evaluate_metrics(records: list, weighting_metric_name: str) -> Met
             aggregated[key] = int(sum(values))
     return aggregated
 
-# Create ServerApp
 app = ServerApp()
 
-# Maps the `strategy` run-config value (see pyproject.toml) to a builder that
-# turns the common FedAvg-style kwargs into the concrete strategy instance.
-# Add an entry here to make another flwr.serverapp.strategy class selectable
-# without touching this file again.
 STRATEGIES = {
     "fedavg": lambda common, run_config: FedAvg(**common),
     "fedprox": lambda common, run_config: FedProx(
@@ -76,10 +61,7 @@ STRATEGIES = {
 
 
 def build_strategy(run_config: dict) -> tuple:
-    """Build the aggregation strategy selected by the `strategy` run-config key.
-
-    Returns (strategy_name, strategy_instance).
-    """
+    """Return the configured strategy name and instance."""
     name = str(run_config.get("strategy", "fedprox")).lower()
     if name not in STRATEGIES:
         raise ValueError(
@@ -104,14 +86,7 @@ def find_best_round(eval_metrics: dict) -> tuple:
 
 
 def save_best_model(result, round_arrays: dict, dataset_name: str, model_tag: str) -> None:
-    """Save the global model from the highest-eval_acc round as
-    best_model_<dataset>_<model_tag>.pt.
-
-    `strategy.start()` only returns the LAST round's arrays on `result.arrays`,
-    so accuracy peaking mid-run and drifting down afterwards would otherwise
-    never get saved. `round_arrays` is filled in by an `evaluate_fn` hook in
-    main() that snapshots the global model each round.
-    """
+    """Save the global classifier snapshot from the round with the highest evaluation accuracy."""
     filename = f"best_model_{dataset_name}_{model_tag}.pt"
     best_round, best_acc = find_best_round(result.evaluate_metrics_clientapp)
     if best_round is None or best_round not in round_arrays:
@@ -132,9 +107,7 @@ def write_results(
     dataset_name: str,
     model_tag: str,
 ) -> None:
-    """Write per-round train/eval metrics and the best eval accuracy to a
-    dedicated results/<timestamp>_<dataset>_<model_tag>_<strategy>_run<run_id>.txt
-    file, so each run gets its own file instead of overwriting the previous one."""
+    """Write per-round metrics to a run-specific text file."""
     train_metrics = result.train_metrics_clientapp
     eval_metrics = result.evaluate_metrics_clientapp
     best_round, best_acc = find_best_round(eval_metrics)
@@ -183,8 +156,7 @@ def write_results(
 
 
 def pooled_metrics(agg: MetricRecord) -> dict:
-    """Recording- and speaker-level metrics from summed confusion counts.
-    ROC-AUC can't be derived from counts, so it is always None."""
+    """Pool confusion counts across clients. ROC-AUC requires scores and is unavailable here."""
     out = {"loss": agg.get("eval_loss")}
     for level, prefix in (("recording", "rec"), ("speaker", "spk")):
         if all(f"{prefix}_{k}" in agg for k in COUNT_KEYS):
@@ -193,8 +165,7 @@ def pooled_metrics(agg: MetricRecord) -> dict:
 
 
 def site_metrics(replies: list, sites: list) -> dict:
-    """Cross-site runs: {site: metrics} from each client's own reply (not
-    aggregated), so every hospital's result is visible on its own."""
+    """Compute separate site metrics from individual client replies."""
     out = {}
     for reply in replies:
         if reply.has_error():
@@ -207,17 +178,7 @@ def site_metrics(replies: list, sites: list) -> dict:
 
 
 def evaluate_global_on_test(grid: Grid, arrays: ArrayRecord, server_round: int, client_arrays: dict | None = None) -> tuple:
-    """One evaluation of the selected model on every client's local test split.
-
-    Each client gets exactly the model that was validated for it during the
-    rounds: the global model (FedAvg & co.) or, for personalized strategies
-    (FedOcw), its own personalized model from the selected round
-    (`client_arrays`: node_id -> ArrayRecord). Messages are built here rather
-    than through the strategy so the strategy's own best-model tracking isn't
-    fed test metrics.
-
-    Returns (aggregated MetricRecord or None, {node_id: partition_id}, replies).
-    """
+    """Test the selected model once without updating the strategy's best-round tracking."""
     client_arrays = client_arrays or {}
     messages = [
         Message(
@@ -245,8 +206,7 @@ def evaluate_global_on_test(grid: Grid, arrays: ArrayRecord, server_round: int, 
 
 def write_experiment_outputs(run_info: dict, history: list, best_round: int, best_arrays: ArrayRecord, test_agg,
                              client_state_dicts: dict | None = None, test_per_site: dict | None = None) -> None:
-    """results.txt + metrics.json + history.csv + best_model.pt (state_dict +
-    config) in results/experiments/[CrossSite/]<StrategyFolder>/<run_name>/<timestamp>/."""
+    """Save the checkpoint, training history and evaluation summaries for one experiment."""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     folder = STRATEGY_FOLDERS.get(run_info["strategy"], run_info["strategy"])
     sites = run_info.get("sites")
@@ -302,92 +262,40 @@ def write_experiment_outputs(run_info: dict, history: list, best_round: int, bes
         f.write(f"selection: {run_info['selection']}\n")
         f.write(f"evaluated_model: {run_info.get('evaluated_model', 'global model of the selected round')}\n\n")
         f.write("Per round (eval = validation set):\n")
-        for h in history:
-            if sites:
-                f.write(
-                    f"Round {h['round']}: train_loss={h['train_loss']:.4f}, mean eval_loss={h['eval_loss']:.4f}, "
-                    f"mean eval_acc={h['eval_acc']:.4f} | "
-                    + ", ".join(f"{s} eval_loss={m['eval_loss']:.4f} eval_acc={m['eval_acc']:.4f}"
-                                for s, m in h["per_site"].items()) + "\n"
-                )
-            else:
-                f.write(
-                    f"Round {h['round']}: train_loss={h['train_loss']:.4f}, "
-                    f"eval_loss={h['eval_loss']:.4f}, eval_acc={h['eval_acc']:.4f}\n"
-                )
-        if sites:
-            write_main_result_per_site(f, main, "round")
-            f.write("\n--- Secondary metrics (best model, test set, per hospital) ---\n")
-            for site, site_test in (test_per_site or {}).items():
-                for level in ("recording", "speaker"):
-                    if site_test.get(level):
-                        m = site_test[level]
-                        f.write(
-                            f"Test {site} [{level}] n={m['n']} acc={m['accuracy']:.4f} "
-                            f"bal_acc={m['balanced_accuracy']:.4f} prec={m['precision']:.4f} rec={m['recall']:.4f} "
-                            f"spec={m['specificity']:.4f} f1={m['f1']:.4f} cm={m['confusion_matrix']}\n"
-                        )
-        else:
-            write_main_result(f, main, "round")
-        if not sites and test is not None:
-            f.write("\n--- Secondary metrics (best model, test set) ---\n")
-            for level in ("recording", "speaker"):
-                if level in test:
-                    m = test[level]
-                    f.write(
-                        f"Test [{level}] n={m['n']} acc={m['accuracy']:.4f} bal_acc={m['balanced_accuracy']:.4f} "
-                        f"prec={m['precision']:.4f} rec={m['recall']:.4f} spec={m['specificity']:.4f} "
-                        f"f1={m['f1']:.4f} cm={m['confusion_matrix']}\n"
-                    )
+        write_history(f, history, "round", sites)
+        write_summary(f, main, "round", test, per_site=(test_per_site or {}) if sites else None)
     print(f"\nExperiment outputs written to {os.path.abspath(out_dir)}")
 
 
 @app.main()
 def main(grid: Grid, context: Context) -> None:
-    """Main entry point for the ServerApp."""
-
-    # Read run config
     num_rounds: int = context.run_config["num-server-rounds"]
     lr: float = context.run_config["lr"]
     dataset_name: str = context.run_config["dataset"]
     model_name: str = context.run_config["model-name"]
     model_tag = model_name.split("/")[-1]
 
-    # E0 (audio only) vs E3 (audio + age + sex), and the validation protocol.
-    # With use-metadata=false and val-size=0 everything below behaves exactly
-    # as the original baseline (legacy outputs, test-based selection).
+    # Without validation or metadata, the baseline selects rounds on the test split.
     use_metadata = bool(context.run_config.get("use-metadata", False))
     val_size = float(context.run_config.get("val-size", 0.0))
     seed = int(context.run_config.get("seed", 42))
     experiment_mode = use_metadata or val_size > 0
-    # Cross-site run: `dataset` lists several datasets, one hospital each.
     sites = parse_sites(dataset_name)
     cross_site = len(sites) > 1
     if cross_site and not experiment_mode:
         raise ValueError("Cross-site runs need the validation protocol (val-size > 0)")
 
-    # Load global model, sized for the selected backbone (the backbone itself
-    # is loaded on clients during training). Seeded so the initial weights
-    # (and downstream training trajectory) are reproducible run to run
-    # instead of drifting by chance.
+    # Only classifier parameters are exchanged. Each client loads its own frozen encoder.
     set_seed(seed)
     hidden_size, num_hidden_states = get_model_dims(model_name)
     global_model = Net(hidden_size=hidden_size, num_hidden_states=num_hidden_states, use_metadata=use_metadata)
     arrays = ArrayRecord.from_torch_state_dict(global_model.state_dict())
 
-    # Build the strategy picked via the `strategy` key in pyproject.toml
-    # (override at run time with: flwr run . --run-config strategy="fedadam")
     strategy_name, strategy = build_strategy(context.run_config)
 
-    # Early stopping: rounds to wait for a new best eval_acc before stopping
-    # the run short of num_rounds. Set to 0 (or negative) to disable.
     patience: int = context.run_config.get("early-stopping-patience", 5)
 
-    # Run the round loop ourselves (instead of strategy.start(), which always
-    # runs exactly num_rounds with no way to stop early) so eval_acc can be
-    # checked after every round. round_arrays snapshots the global model each
-    # round so the best-performing one can be recovered after the run, since
-    # a Result's `arrays` only ever holds the LAST round's weights.
+    # Run rounds explicitly for early stopping and retain snapshots for best-round selection.
     train_config = ConfigRecord({"lr": lr, "strategy": strategy_name})
     evaluate_config = ConfigRecord({"split": "val"})
     round_arrays: dict[int, ArrayRecord] = {}
@@ -404,7 +312,6 @@ def main(grid: Grid, context: Context) -> None:
     for current_round in range(1, num_rounds + 1):
         print(f"\n[ROUND {current_round}/{num_rounds}]")
 
-        # --- Training (ClientApp-side) ---
         train_replies = grid.send_and_receive(
             messages=strategy.configure_train(current_round, arrays, train_config, grid),
             timeout=3600,
@@ -417,7 +324,6 @@ def main(grid: Grid, context: Context) -> None:
             result.train_metrics_clientapp[current_round] = agg_train_metrics
             print(f"  train: {dict(agg_train_metrics)}")
 
-        # --- Evaluation (ClientApp-side) ---
         evaluate_replies = grid.send_and_receive(
             messages=strategy.configure_evaluate(current_round, arrays, evaluate_config, grid),
             timeout=3600,
@@ -428,12 +334,10 @@ def main(grid: Grid, context: Context) -> None:
             print(f"  eval:  {dict(agg_evaluate_metrics)}")
 
         round_arrays[current_round] = arrays
-        # Personalized strategies (FedOcw) train/validate a separate model per
-        # client; keep that round's per-client models for the final test.
+        # Retain personalized weights for the selected round's final test.
         if getattr(strategy, "client_models", None):
             round_client_arrays[current_round] = dict(strategy.client_models)
 
-        # --- Early stopping check ---
         eval_acc = agg_evaluate_metrics.get("eval_acc") if agg_evaluate_metrics is not None else None
         if eval_acc is not None and experiment_mode:
             eval_loss = agg_evaluate_metrics.get("eval_loss", float("inf"))
@@ -444,13 +348,10 @@ def main(grid: Grid, context: Context) -> None:
                 "eval_acc": eval_acc,
                 **pooled_metrics(agg_evaluate_metrics),
             }
-            # Validation accuracy, ties broken by lower validation loss (small
-            # val sets saturate accuracy quickly).
+            # Break accuracy ties using the lower validation loss.
             key = (eval_acc, -eval_loss)
             if cross_site:
-                # Each hospital counts equally: eval_loss / eval_acc become the
-                # MEAN over hospitals (the pooled numbers above would be
-                # dominated by the site with more recordings).
+                # Give each site equal weight regardless of cohort size.
                 per_site = site_metrics(evaluate_replies, sites)
                 if len(per_site) != len(sites):
                     print(f"WARNING: round {current_round}: validation metrics from {sorted(per_site)} only")
@@ -488,9 +389,7 @@ def main(grid: Grid, context: Context) -> None:
     if experiment_mode:
         n_clients = len(list(grid.get_node_ids()))
         experiment = "E3" if use_metadata else "E0"
-        # Same default as the fedprox entry in STRATEGIES.
         proximal_mu = float(context.run_config.get("proximal-mu", 0.01)) if strategy_name == "fedprox" else None
-        # Same defaults as the fedocw entry in STRATEGIES.
         fedocw = {
             "mu": float(context.run_config.get("fedocw-mu", 0.05)),
             "eta": float(context.run_config.get("fedocw-eta", context.run_config.get("lr", 0.001))),
@@ -556,10 +455,8 @@ def main(grid: Grid, context: Context) -> None:
         )
         return
 
-    # Save the best-performing round's model
     save_best_model(result, round_arrays, dataset_name, model_tag)
 
-    # Save per-round metrics and the best eval accuracy to disk
     write_results(
         strategy_name, context.run_config, result, context.run_id, current_round, dataset_name, model_tag
     )
