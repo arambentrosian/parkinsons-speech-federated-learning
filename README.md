@@ -1,5 +1,7 @@
 # Parkinson’s disease classification from speech
 
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](docs/setup.md) [![PyTorch](https://img.shields.io/badge/PyTorch-2.12-EE4C2C?logo=pytorch&logoColor=white)](parkinson/pyproject.toml) [![Flower](https://img.shields.io/badge/Flower-1.36-FF7B00)](parkinson/pyproject.toml) [![Protocol checks](https://github.com/arambentrosian/parkinsons-speech-federated-learning/actions/workflows/protocol.yml/badge.svg?branch=main)](https://github.com/arambentrosian/parkinsons-speech-federated-learning/actions/workflows/protocol.yml)
+
 **Diploma thesis · School of Electrical and Computer Engineering · National Technical University of Athens**
 
 I built a PyTorch pipeline to compare centralized training with federated learning on Italian and Spanish speech. The task is binary classification of speakers with Parkinson’s disease (PD) and healthy controls (HC). The key design choice was to keep the same speakers in the test set when changing the training method or client count.
@@ -20,6 +22,14 @@ Both sites contributed training and test speakers. These runs measure performanc
 | XLS-R 300M | FedOcw | 7/8 | 15/20 | 78.6% |
 | Whisper Small | FedAvg | 8/8 | 18/20 | 92.9% |
 | Whisper Small | FedOcw | 7/8 | 17/20 | 85.7% |
+
+~~~mermaid
+xychart-beta
+    title "Cross-site speaker accuracy (28 held-out speakers)"
+    x-axis ["XLS-R FedAvg", "XLS-R FedOcw", "Whisper FedAvg", "Whisper FedOcw"]
+    y-axis "Accuracy (%)" 0 --> 100
+    bar [85.7, 78.6, 92.9, 85.7]
+~~~
 
 The server selects the round using the mean validation accuracy of the two sites, giving each site equal weight. Combined test accuracy gives each **speaker** equal weight.
 
