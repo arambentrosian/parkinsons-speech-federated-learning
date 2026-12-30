@@ -12,10 +12,9 @@ import numpy as np
 import pandas as pd
 import torch
 
-from parkinson.paths import DATA_ROOT
+from parkinson.paths import ITALIAN_METADATA_DIR, NEUROVOZ_PATH, italian_metadata_path
 
-NEUROVOZ_METADATA_DIR = os.path.join(DATA_ROOT, "neurovoz_v3", "data", "metadata")
-ITALIAN_METADATA_DIR = os.path.join(DATA_ROOT, "metadata", "italian")
+NEUROVOZ_METADATA_DIR = os.path.join(NEUROVOZ_PATH, "data", "metadata")
 
 METADATA_FEATURES = ["age_z", "age_missing", "sex_female", "sex_male", "sex_missing"]
 METADATA_INPUT_DIM = len(METADATA_FEATURES)
@@ -189,7 +188,7 @@ def _read_italian_persons(issues: list) -> list:
     src = ITALIAN_SOURCE
     persons = {}
     for spec in src["files"]:
-        path = os.path.join(ITALIAN_METADATA_DIR, spec["file"])
+        path = italian_metadata_path(spec["file"])
         if not os.path.exists(path):
             raise MetadataUnavailableError(
                 f"Italian metadata file not found: {path} (see the repository README)"

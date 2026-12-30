@@ -31,7 +31,7 @@ from parkinson.metadata import (  # noqa: E402
 )
 from parkinson.server_app import aggregate_evaluate_metrics, build_strategy, STRATEGIES  # noqa: E402
 
-REPO = task.DATA_ROOT
+REPO = os.environ.get("PD_LEGACY_ROOT", task.DATA_ROOT)
 DIMS = {"facebook/wav2vec2-xls-r-300m": (1024, 25), "openai/whisper-small": (768, 13)}
 RESULTS = []
 
@@ -77,9 +77,9 @@ def t_mapping_against_csv():
     import pandas as pd
 
     ds = task.get_dataset("spanish", use_metadata=True)
-    meta_dir = os.path.join(REPO, "neurovoz_v3", "data", "metadata")
+    meta_dir = os.path.join(task.NEUROVOZ_PATH, "data", "metadata")
     raw = pd.concat([pd.read_csv(os.path.join(meta_dir, f)) for f in ("metadata_hc.csv", "metadata_pd.csv")])
-    raw["path"] = raw["Audio"].apply(lambda a: os.path.join(REPO, "neurovoz_v3", a))
+    raw["path"] = raw["Audio"].apply(lambda a: os.path.join(task.NEUROVOZ_PATH, a))
     by_path = raw.set_index("path")
     paths = [a["path"] for a in ds.cast_column("audio", ds.features["audio"].__class__(decode=False))["audio"]]
     for i in range(0, len(ds), 97):

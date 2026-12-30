@@ -17,12 +17,17 @@ The Flower project pins the research dependencies in [pyproject.toml](../parkins
 
 ### Private inputs
 
-Supply authorized local copies outside Git. Set absolute paths in every process that reads data, including Flower simulation workers. For the original layout, run the following commands from the repository root. Adapt both paths to your local storage.
+Supply authorized local copies outside Git. Set absolute paths in every process that reads data, including Flower simulation workers. For the thesis archive, run these commands from the repository root. Adapt the paths if your checkout is elsewhere.
 
 ~~~bash
-export PD_DATA_ROOT="$(cd ../flower_parkinson && pwd)"
+export PD_DATA_ROOT="$(cd ../../03_Datasets && pwd)"
+export PD_LEGACY_ROOT="$(cd ../flower_parkinson && pwd)"  # optional checkpoint checks
 export PD_ITALIAN_ALIASES="$(cd ../private && pwd)/italian_aliases.json"
 ~~~
+
+In the archive layout, keep the three original cohort directories under `Italian/Italian Parkinson's Voice and speech` and the NeuroVoz data under `Spanish_NeuroVoz/data`. The loader maps both control cohorts to HC and sorts each class by filename. The code detects this layout automatically when the project is in `02_Source_Code` next to `03_Datasets`. Do not share full paths or logs containing participant directory names.
+
+The original flat layout is also supported. Set `PD_DATA_ROOT` to its parent directory containing the following paths.
 
 | Location below PD_DATA_ROOT | Required contents |
 | --- | --- |
@@ -35,7 +40,7 @@ The loader also accepts the prior `PD_ALIAS_FILE` setting or `PD_DATA_ROOT/priva
 
 ### Run experiments
 
-The smoke test checks both datasets. Add `--backbone` to exercise the encoders or `--legacy` to check trusted historical checkpoints under `PD_DATA_ROOT/legacy_results`. The Spanish training example only requires NeuroVoz and its metadata.
+The smoke test checks both datasets. Add `--backbone` to exercise the encoders or `--legacy` to check trusted historical checkpoints under `PD_LEGACY_ROOT/legacy_results` (defaults to `PD_DATA_ROOT/legacy_results`). The Spanish training example only requires NeuroVoz and its metadata.
 
 ~~~bash
 (cd parkinson && .venv/bin/python tests/smoke_metadata.py)

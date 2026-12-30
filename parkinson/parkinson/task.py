@@ -15,7 +15,6 @@ from datasets import Audio, ClassLabel, Dataset
 from torch.utils.data import DataLoader
 from transformers import AutoConfig, AutoFeatureExtractor, AutoModel
 
-from parkinson.paths import DATA_ROOT
 from parkinson.speaker_aliases import load_aliases
 from parkinson.splits import (
     PROTOCOL_CLIENTS,
@@ -28,6 +27,7 @@ from parkinson.splits import (
     deal_speakers,
     regrouped_client_splits,
 )
+from parkinson.paths import DATA_ROOT, NEUROVOZ_PATH, italian_recordings
 from parkinson.evaluation import unpack_batch
 from parkinson.metadata import (
     METADATA_EMBED_DIM,
@@ -38,9 +38,6 @@ from parkinson.metadata import (
 )
 
 LOCAL_FILES_ONLY = False
-
-ITALIAN_DATASET_PATH = os.path.join(DATA_ROOT, "dataset", "test")
-NEUROVOZ_PATH = os.path.join(DATA_ROOT, "neurovoz_v3")
 
 EMBEDDING_TARGET_SR = 16000
 EMBEDDING_MAX_SAMPLES = 160000  # 10s cap, bounds per-sample compute/memory
@@ -94,11 +91,9 @@ def _italian_speaker_id(filename: str) -> str:
 def _load_italian_dataset() -> Dataset:
     file_paths, labels, speaker_ids = [], [], []
     for label_name, label in (("HC", 0), ("PD", 1)):
-        class_dir = os.path.join(ITALIAN_DATASET_PATH, label_name)
-        for filename in sorted(os.listdir(class_dir)):
-            if not filename.lower().endswith(".wav"):
-                continue
-            file_paths.append(os.path.join(class_dir, filename))
+        for recording in italian_recordings(label_name):
+            filename = recording.name
+            file_paths.append(str(recording))
             labels.append(label)
             speaker_ids.append(_italian_speaker_id(filename))
 
