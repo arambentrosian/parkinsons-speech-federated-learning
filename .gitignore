@@ -22,6 +22,7 @@ results/
 !/.github/workflows/protocol.yml
 !/tests/test_protocol.py
 !/docs/setup.md
+!/docs/thesis.pdf
 !/docs/results.md
 legacy_results/
 code_snapshots/
