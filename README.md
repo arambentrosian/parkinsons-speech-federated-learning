@@ -14,7 +14,7 @@ In the two-site simulation, **Whisper Small with FedAvg classified 26 of 28 test
 
 ### One language per client
 
-Both sites contributed training and test speakers. These runs measure performance on new speakers from the two participating sites. Generalization to a third site remains untested.
+Both sites contributed training and test speakers. These runs measure performance on new speakers from the two participating sites.
 
 | Frozen encoder | Strategy | Italian | Spanish | Combined accuracy |
 | --- | --- | ---: | ---: | ---: |
