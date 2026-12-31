@@ -75,6 +75,22 @@ Two clients train collaboratively: one holds ItalianPVS and the other NeuroVoz. 
 
 These findings are limited to the study datasets, small test cohorts, a single seed and simulated federation. The models are not clinically validated.
 
+## How the training pipeline works
+
+~~~mermaid
+flowchart TD
+    A["Recordings grouped by speaker"] --> B["Normalize audio and resample to 16 kHz"]
+    B --> C["Frozen XLS-R or Whisper encoder"]
+    C --> D["Cache hidden states and learn layer weights"]
+    D --> E["Attention, mean and standard deviation pooling"]
+    E --> F["Trainable classifier"]
+    M["Age and sex in E3 only"] --> F
+    F --> G["Centralized optimizer"]
+    F --> H["Flower clients and server"]
+    G --> I["Average PD probability per speaker"]
+    H --> I
+~~~
+
 ## Repository
 
 - [`parkinson/`](parkinson/) — shared model pipeline and Flower client/server implementation.
